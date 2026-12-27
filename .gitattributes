@@ -1,0 +1,7 @@
+* text=auto
+fn-app-scheduler/cmd/* text eol=lf
+scripts/*.sh text eol=lf
+scripts/*.py text eol=lf
+*.png binary
+*.PNG binary
+*.fpk binary

@@ -1,0 +1,22 @@
+# Rust build output
+/target/
+Cargo.lock.bak
+
+# Generated fnOS package artifacts
+/dist/
+*.fpk
+fn-app-scheduler/app/bin/scheduler-server
+
+# Local runtime data
+*.sqlite3
+*.sqlite3-*
+*.db
+*.log
+
+# Editors and operating systems
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+__pycache__/
+*.pyc

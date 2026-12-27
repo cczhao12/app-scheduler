@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust tests, UI syntax and smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust, musl target and musl-gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustc --version
+          cargo --version
+          musl-gcc --version | head -n 1
+
+      - name: Rust unit tests
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo test --locked --target x86_64-unknown-linux-musl
+
+      - name: Check embedded JavaScript and Python scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in web/*.js; do node --check "$file"; done
+          python3 -m py_compile scripts/verify-fpk.py scripts/smoke-test.py
+
+      - name: Build release binary and run end-to-end smoke test
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          python3 scripts/smoke-test.py target/x86_64-unknown-linux-musl/release/scheduler-server

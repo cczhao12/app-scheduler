@@ -1,0 +1,29 @@
+[package]
+name = "fn-app-scheduler"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "A fast, mobile-first scheduler for fnOS apps and Docker containers"
+
+[[bin]]
+name = "scheduler-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+chrono = { version = "0.4", features = ["serde"] }
+libc = "0.2"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "fs"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+url = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

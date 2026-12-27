@@ -1,0 +1,90 @@
+#!/bin/bash
+set -eu
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+    echo "$1" >&2
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE" || true
+    fi
+    exit 1
+}
+
+if [ "$EUID" = 0 ] || [ "$EUID" != "${TRIM_UID:-$EUID}" ]; then
+    fail "定时启停必须使用飞牛分配的普通应用账号运行"
+fi
+
+binary="$TRIM_APPDEST/bin/scheduler-server"
+web_socket="$TRIM_APPDEST/app.sock"
+database="$TRIM_PKGVAR/plan.sqlite3"
+pid_file="$TRIM_PKGTMP/scheduler.pid"
+log_file="$TRIM_PKGTMP/scheduler.log"
+
+exec 9>"$TRIM_PKGTMP/scheduler.lock"
+flock -x 9
+
+read_pid() {
+    local -a args=()
+    [ -f "$pid_file" ] && read -r pid < "$pid_file" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [ "$(stat -Lc '%u' "/proc/$pid" 2>/dev/null)" = "$EUID" ] || return 1
+    mapfile -d '' -t args 2>/dev/null < "/proc/$pid/cmdline" || return 1
+    [ "${#args[@]}" = 5 ] &&
+        [ "${args[0]}" = "$binary" ] && [ "${args[1]}" = --socket ] &&
+        [ "${args[2]}" = "$web_socket" ] && [ "${args[3]}" = --db ] &&
+        [ "${args[4]}" = "$database" ]
+}
+
+status() {
+    read_pid && [ -S "$web_socket" ] &&
+        [ "$(stat -Lc '%a' "$web_socket" 2>/dev/null)" = 666 ]
+}
+
+stop_app() {
+    if read_pid; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+        for ((attempt=0; attempt<50; attempt++)); do
+            if ! read_pid; then break; fi
+            sleep 0.2
+        done
+        if read_pid; then fail "定时启停服务停止超时"; fi
+    fi
+    rm -f -- "$pid_file" "$web_socket"
+}
+
+start_app() {
+    if status; then return 0; fi
+    stop_app
+    [ -x "$binary" ] || fail "找不到调度服务程序，请重新安装完整安装包"
+    [ -w "$TRIM_APPDEST" ] && [ -x "$TRIM_APPDEST" ] &&
+        [ -w "$TRIM_PKGVAR" ] && [ -x "$TRIM_PKGVAR" ] ||
+        fail "应用账号无法写入网关套接字目录或运行数据目录"
+    if [ -e "$database" ] && { [ ! -r "$database" ] || [ ! -w "$database" ]; }; then
+        fail "应用账号无法读写已有计划数据库"
+    fi
+    # Drop the legacy delegated OAuth session directory left by older versions.
+    rm -rf -- "$TRIM_PKGVAR/fnos-cli"
+    if [ -f "$log_file" ] && [ "$(stat -Lc '%s' "$log_file" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+        mv -f -- "$log_file" "$log_file.1"
+    fi
+
+    nohup setsid "$binary" --socket "$web_socket" --db "$database" \
+        </dev/null >"$log_file" 2>&1 9>&- &
+    local launched=$!
+    echo "$launched" > "$pid_file"
+    for ((attempt=0; attempt<50; attempt++)); do
+        if status; then return 0; fi
+        if ! kill -0 "$launched" 2>/dev/null; then break; fi
+        sleep 0.2
+    done
+    stop_app
+    fail "定时启停服务启动失败，详情见 $log_file"
+}
+
+case "${1:-}" in
+    start) start_app ;;
+    stop) stop_app ;;
+    status) if status; then exit 0; else exit 3; fi ;;
+    *) exit 1 ;;
+esac
