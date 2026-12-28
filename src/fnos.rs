@@ -151,10 +151,17 @@ fn cli_path() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [
+            let mut candidates = vec![
+                // Next to the executable.
                 dir.join("fnos-cli"),
                 dir.join("vendor").join("fnos-cli").join("linux-x64"),
-            ] {
+            ];
+            if let Some(app_dir) = dir.parent() {
+                // Packaged layout: `$TRIM_APPDEST/bin/scheduler-server` with
+                // `$TRIM_APPDEST/vendor/fnos-cli/linux-x64`.
+                candidates.push(app_dir.join("vendor").join("fnos-cli").join("linux-x64"));
+            }
+            for candidate in candidates {
                 if candidate.is_file() {
                     return candidate;
                 }
