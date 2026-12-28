@@ -1,8 +1,8 @@
 appname=fn-app-scheduler
-version=0.2.0
+version=0.3.0
 display_name=定时启停
-desc=为飞牛应用和 Docker 容器安排定时启停；支持手机端优化界面、执行预览、失败 Bark 通知与数据迁移。
-changelog=Rust 重写版本：使用单个本机二进制运行，无需 Python 运行时。重构手机端界面与交互，新增 Bark 失败通知；移除爱快端口映射与 Webhook，并自动清理旧版相关配置。保留定时、周期、间隔、单次、暂停/跳过、执行预览、开机恢复与备份导入导出，并兼容导入旧版计划数据库。
+desc=为飞牛应用和 Docker 容器安排定时启停；支持飞牛授权、手机端优化界面、执行预览、失败 Bark 通知与数据迁移。
+changelog=新增「设置 → 飞牛授权」：通过随包的官方 fnos-cli 完成一次性授权码授权，授权后经飞牛应用中心与 Docker 接口启停飞牛应用和容器，令牌仅保存在本机私有目录并自动续期；未授权时仍使用本机 appcenter-cli / docker CLI。任务卡片默认折叠，右侧新增展开/收起按钮；修复自动刷新时任务列表滚动偶发闪动（改为就地更新 DOM）。
 source=thirdparty
 platform=x86
 maintainer=cczhao12

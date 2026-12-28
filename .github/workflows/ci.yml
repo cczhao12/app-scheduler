@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           for file in web/*.js; do node --check "$file"; done
-          python3 -m py_compile scripts/verify-fpk.py scripts/smoke-test.py
+          python3 -m py_compile scripts/verify-fpk.py scripts/prepare-fnos-cli.py scripts/smoke-test.py
 
       - name: Build release binary and run end-to-end smoke test
         shell: bash

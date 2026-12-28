@@ -56,11 +56,19 @@
     return best;
   }
 
+  function isExpanded(state, task) {
+    return Boolean(state.expandedTasks && state.expandedTasks.has(task.id));
+  }
+
   function taskCard(task, state) {
+    const expanded = isExpanded(state, task);
     const steps = (task.steps || []).filter(supportedStep);
     const activeSteps = steps.filter(function (step) { return step.enabled !== false; });
     const visual = activeSteps[0] || steps[0] || { action: task.action || "start" };
     const busy = taskBusy(state, task);
+    const next = task.next_run ? FAS.planTime(task.next_run) : (task.enabled && !task.blocked ? "暂无" : "—");
+    const nextRel = task.next_run ? FAS.relative(task.next_run) : "";
+    const last = task.last_run ? FAS.planTime(task.last_run) : "尚未执行";
     const tags = [];
     if (task.blocked) tags.push('<span class="mini-tag danger">需要处理</span>');
     if (!task.enabled) tags.push('<span class="mini-tag muted">已停用</span>');
@@ -68,27 +76,33 @@
     if (task.skip_slot) tags.push('<span class="mini-tag info">' + icon("skip") + "跳过 " + esc(FAS.planTimeShort(task.skip_slot)) + "</span>");
     if (task.resume_on_boot) tags.push('<span class="mini-tag soft">开机恢复</span>');
     tags.push('<span class="mini-tag soft">' + steps.length + " 个动作</span>");
-    const next = task.next_run ? FAS.planTime(task.next_run) : (task.enabled && !task.blocked ? "暂无" : "—");
-    const nextRel = task.next_run ? FAS.relative(task.next_run) : "";
-    const last = task.last_run ? FAS.planTime(task.last_run) : "尚未执行";
+    // When collapsed, keep the most useful piece of information visible in the header.
+    if (!expanded) tags.push('<span class="mini-tag time-tag">' + icon("clock") + esc(task.blocked ? "已暂停" : "下次 " + next) + "</span>");
     const block = task.blocked ? '<div class="block-banner">' + icon("alert") + "<span>" + esc(task.block_reason || "此任务暂时无法执行") + "</span></div>" : "";
-    return '<article class="task-card' + (task.enabled ? "" : " is-off") + (task.blocked ? " is-blocked" : "") + '" data-task-id="' + task.id + '">' +
+    const collapseId = "task-collapse-" + task.id;
+    const toggleLabel = expanded ? "收起" : "展开";
+    return '<article class="task-card' + (task.enabled ? "" : " is-off") + (task.blocked ? " is-blocked" : "") + (expanded ? " is-expanded" : " is-collapsed") + '" data-task-id="' + task.id + '">' +
       '<div class="task-head">' +
         '<div class="task-icon tone-' + FAS.toneForAction(visual.action) + '">' + icon(visual.action === "start" ? "play" : visual.action === "stop" ? "stop" : "download") + "</div>" +
         '<div class="task-title"><h3>' + esc(task.name) + '</h3><div class="task-tags">' + tags.join("") + "</div></div>" +
-        '<button type="button" class="switch" role="switch" aria-checked="' + Boolean(task.enabled) + '" aria-label="' + (task.enabled ? "停用" : "启用") + " " + esc(task.name) + '" data-action="toggle-task" data-id="' + task.id + '"><span></span></button>' +
+        '<div class="task-head-actions">' +
+          '<button type="button" class="switch" role="switch" aria-checked="' + Boolean(task.enabled) + '" aria-label="' + (task.enabled ? "停用" : "启用") + " " + esc(task.name) + '" data-action="toggle-task" data-id="' + task.id + '"><span></span></button>' +
+          '<button type="button" class="task-toggle" data-action="toggle-expand" data-id="' + task.id + '" aria-expanded="' + expanded + '" aria-controls="' + collapseId + '" aria-label="' + toggleLabel + " " + esc(task.name) + '" title="' + toggleLabel + '">' + icon("down", "task-toggle-icon") + "</button>" +
+        "</div>" +
       "</div>" +
-      '<div class="task-body">' + block +
-        (steps.length ? '<div class="task-steps">' + steps.map(function (step) { return stepLine(task, state, step); }).join("") + "</div>" : (!task.blocked ? '<div class="empty-inline">没有可显示的子任务，请编辑任务。</div>' : "")) +
-      "</div>" +
-      '<div class="task-times">' +
-        '<div class="time-cell"><small>' + (task.blocked ? "执行状态" : "下次执行") + '</small><strong>' + esc(task.blocked ? "已暂停" : next) + "</strong>" + (nextRel && !task.blocked ? "<em>" + esc(nextRel) + "</em>" : "") + "</div>" +
-        '<div class="time-cell"><small>上次执行</small><span>' + esc(last) + "</span></div>" +
-      "</div>" +
-      '<div class="task-foot">' +
-        '<button type="button" class="btn btn-soft btn-run" data-action="run-task" data-id="' + task.id + '"' + (busy || task.blocked ? " disabled" : "") + ">" + icon(busy ? "clock" : "play") + (busy ? "执行中…" : "立即执行") + "</button>" +
-        '<button type="button" class="btn btn-ghost" data-action="edit-task" data-id="' + task.id + '">' + icon("edit") + "编辑</button>" +
-        '<button type="button" class="icon-btn icon-btn-outline" data-action="more-task" data-id="' + task.id + '" aria-label="' + esc(task.name) + ' 的更多操作">' + icon("more") + "</button>" +
+      '<div class="task-collapse" id="' + collapseId + '">' +
+        '<div class="task-body">' + block +
+          (steps.length ? '<div class="task-steps">' + steps.map(function (step) { return stepLine(task, state, step); }).join("") + "</div>" : (!task.blocked ? '<div class="empty-inline">没有可显示的子任务，请编辑任务。</div>' : "")) +
+        "</div>" +
+        '<div class="task-times">' +
+          '<div class="time-cell"><small>' + (task.blocked ? "执行状态" : "下次执行") + '</small><strong>' + esc(task.blocked ? "已暂停" : next) + "</strong>" + (nextRel && !task.blocked ? "<em>" + esc(nextRel) + "</em>" : "") + "</div>" +
+          '<div class="time-cell"><small>上次执行</small><span>' + esc(last) + "</span></div>" +
+        "</div>" +
+        '<div class="task-foot">' +
+          '<button type="button" class="btn btn-soft btn-run" data-action="run-task" data-id="' + task.id + '"' + (busy || task.blocked ? " disabled" : "") + ">" + icon(busy ? "clock" : "play") + (busy ? "执行中…" : "立即执行") + "</button>" +
+          '<button type="button" class="btn btn-ghost" data-action="edit-task" data-id="' + task.id + '">' + icon("edit") + "编辑</button>" +
+          '<button type="button" class="icon-btn icon-btn-outline" data-action="more-task" data-id="' + task.id + '" aria-label="' + esc(task.name) + ' 的更多操作">' + icon("more") + "</button>" +
+        "</div>" +
       "</div>" +
     "</article>";
   }
@@ -137,6 +151,19 @@
     return { all: state.tasks.length, enabled: enabled, disabled: state.tasks.length - enabled };
   }
 
+  function needsFnos(state) {
+    return state.tasks.some(function (task) {
+      return (task.steps || []).some(function (step) { return step.kind === "app" || step.kind === "container"; });
+    });
+  }
+
+  function fnosHint(state) {
+    if (!state.fnos || state.fnos.configured || !needsFnos(state)) return "";
+    return '<div class="banner warn fnos-hint">' + icon("alert") +
+      "<span>飞牛应用和 Docker 容器的启停需要通过飞牛授权执行，请先在「设置 → 飞牛授权」完成授权。</span>" +
+      '<button type="button" class="btn btn-soft btn-sm" data-nav="settings">去授权</button></div>';
+  }
+
   views.tasks = function (state) {
     const counts = taskCounts(state);
     const next = nextTaskOf(state);
@@ -156,19 +183,20 @@
       return '<button type="button" class="chip' + (state.filter === item[0] ? " active" : "") + '" data-action="task-filter" data-filter="' + item[0] + '">' + item[1] + ' <span>' + item[2] + "</span></button>";
     }).join("");
     return '<section class="page tasks-page" aria-labelledby="page-title">' +
-      '<header class="page-head"><div><div class="eyebrow">SCHEDULE</div><h1 id="page-title">定时任务</h1><p class="page-sub">让 NAS 按你的节奏启停，安静地运行在后台。</p></div>' +
+      '<header class="page-head" data-region="head"><div><div class="eyebrow">SCHEDULE</div><h1 id="page-title">定时任务</h1><p class="page-sub">让 NAS 按你的节奏启停，安静地运行在后台。</p></div>' +
         '<div class="page-actions"><button type="button" class="btn btn-soft" data-action="daily-template">' + icon("clock") + '每天启停</button><button type="button" class="btn btn-primary" data-action="new-task">' + icon("plus") + "新建任务</button></div></header>" +
-      '<div class="overview">' +
+      '<div class="overview" data-region="overview">' +
         '<div class="stat-card stat-brand"><div class="stat-icon">' + icon("bolt") + '</div><div><small>正在启用</small><strong>' + counts.enabled + ' <em>条计划</em></strong></div></div>' +
         '<div class="stat-card"><div class="stat-icon tone-pull">' + icon("clock") + '</div><div><small>下一项</small><strong class="stat-time">' + esc(nextTitle) + '</strong><span class="stat-sub">' + esc(nextSub) + "</span></div></div>" +
         '<div class="stat-card"><div class="stat-icon tone-start">' + icon("runs") + '</div><div><small>今日执行</small><strong>' + todayRuns + ' <em>次</em></strong></div></div>' +
       "</div>" +
-      (state.error ? '<div class="banner error">' + icon("alert") + "<span>" + esc(state.error) + '</span><button type="button" class="btn btn-ghost btn-sm" data-action="refresh-state">重试</button></div>' : "") +
-      '<div class="toolbar"><div class="chips" role="group" aria-label="筛选任务">' + filterChips + "</div>" +
+      (state.error ? '<div class="banner error" data-region="error-banner">' + icon("alert") + "<span>" + esc(state.error) + '</span><button type="button" class="btn btn-ghost btn-sm" data-action="refresh-state">重试</button></div>' : "") +
+      fnosHint(state) +
+      '<div class="toolbar" data-region="toolbar"><div class="chips" role="group" aria-label="筛选任务">' + filterChips + "</div>" +
         '<div class="toolbar-right"><div class="search-box">' + icon("search") + '<input id="task-search" type="search" placeholder="搜索任务或目标" autocomplete="off" aria-label="搜索任务" value="' + esc(state.search) + '"></div>' +
         '<button type="button" class="icon-btn icon-btn-outline" data-action="refresh-state" aria-label="刷新任务" title="每 30 秒自动刷新">' + icon("refresh") + "</button></div></div>" +
-      '<div class="task-list" id="task-list" aria-live="polite">' + (state.loading && !state.tasks.length ? '<div class="skeleton-list"><div class="skeleton-row tall"></div><div class="skeleton-row tall"></div><div class="skeleton-row tall"></div></div>' : views.taskList(state)) + "</div>" +
-      '<p class="sync-note">' + icon("info") + "最近同步 " + esc(lastSync) + " · 页面可见时每 30 秒自动刷新</p>" +
+      '<div class="task-list" id="task-list" data-region="task-list" aria-live="polite">' + (state.loading && !state.tasks.length ? '<div class="skeleton-list"><div class="skeleton-row tall"></div><div class="skeleton-row tall"></div><div class="skeleton-row tall"></div></div>' : views.taskList(state)) + "</div>" +
+      '<p class="sync-note" data-region="sync-note">' + icon("info") + "最近同步 " + esc(lastSync) + " · 页面可见时每 30 秒自动刷新</p>" +
     "</section>";
   };
 
@@ -212,10 +240,10 @@
         (preview.next ? '<div class="load-more"><button type="button" class="btn btn-soft" data-action="preview-more"' + (state.previewMoreLoading ? " disabled" : "") + ">" + icon("down") + (state.previewMoreLoading ? "加载中…" : "加载更多") + "</button></div>" : '<p class="sync-note center">' + icon("check") + "已显示全部即将执行的动作</p>");
     }
     return '<section class="page preview-page" aria-labelledby="page-title">' +
-      '<header class="page-head"><div><div class="eyebrow">NEXT 24 HOURS</div><h1 id="page-title">执行预览</h1><p class="page-sub">按 NAS 本地时间展示未来 24 小时的时间线，提前发现冲突。</p></div>' +
+      '<header class="page-head" data-region="head"><div><div class="eyebrow">NEXT 24 HOURS</div><h1 id="page-title">执行预览</h1><p class="page-sub">按 NAS 本地时间展示未来 24 小时的时间线，提前发现冲突。</p></div>' +
       '<div class="page-actions"><button type="button" class="btn btn-soft" data-action="refresh-preview">' + icon("refresh") + "刷新预览</button></div></header>" +
-      (state.previewError && preview ? '<div class="banner warn">' + icon("alert") + "<span>" + esc(state.previewError) + "</span></div>" : "") +
-      body + "</section>";
+      (state.previewError && preview ? '<div class="banner warn" data-region="warn-banner">' + icon("alert") + "<span>" + esc(state.previewError) + "</span></div>" : "") +
+      '<div data-region="preview-body">' + body + "</div></section>";
   };
 
   // ---------- Runs ----------
@@ -271,10 +299,10 @@
       body = '<div class="run-list">' + filtered.map(function (run) { return runCard(run, state); }).join("") + "</div>";
     }
     return '<section class="page runs-page" aria-labelledby="page-title">' +
-      '<header class="page-head"><div><div class="eyebrow">ACTIVITY</div><h1 id="page-title">执行记录</h1><p class="page-sub">最近 100 次执行，点开可查看每一步的输出与耗时。</p></div>' +
+      '<header class="page-head" data-region="head"><div><div class="eyebrow">ACTIVITY</div><h1 id="page-title">执行记录</h1><p class="page-sub">最近 100 次执行，点开可查看每一步的输出与耗时。</p></div>' +
       '<div class="page-actions"><button type="button" class="btn btn-soft" data-action="refresh-state">' + icon("refresh") + "刷新</button></div></header>" +
-      (state.runs.length ? '<div class="toolbar toolbar-simple"><div class="chips" role="group" aria-label="筛选执行记录">' + filters + "</div></div>" : "") +
-      body + "</section>";
+      (state.runs.length ? '<div class="toolbar toolbar-simple" data-region="toolbar"><div class="chips" role="group" aria-label="筛选执行记录">' + filters + "</div></div>" : "") +
+      '<div data-region="runs-body">' + body + "</div></section>";
   };
 
   views.runDetail = function (run, state) {
@@ -369,6 +397,52 @@
     return { active: "活动（立即亮屏）", timeSensitive: "时效性通知", passive: "被动（仅通知中心）" }[level] || level;
   }
 
+  function fnosSettings(state) {
+    const status = state.fnos;
+    const busy = state.fnosBusy || "";
+    if (!state.fnosLoaded && !status) {
+      return '<section class="settings-card fnos-card"><div class="setting-title" data-region="title"><span class="setting-icon tone-accent">' + icon("app") + '</span><div><strong>飞牛授权</strong><p>通过飞牛管理员授权后，可控制飞牛应用与 Docker 容器。</p></div></div>' +
+        '<div class="skeleton-list" data-region="loading"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></section>';
+    }
+    const url = state.fnosUrl != null ? state.fnosUrl : ((status && status.url) || "");
+    const tlsInsecure = state.fnosTls != null ? state.fnosTls : Boolean(status && status.tls_insecure);
+    const authorization = state.fnosAuthorization || "";
+    const code = state.fnosCode || "";
+    const configured = Boolean(status && status.configured);
+    const disabled = busy ? " disabled" : "";
+    const tags = configured
+      ? '<div class="fnos-tags" data-region="tags"><span class="state-pill ' + (status.app_center ? "ok" : "muted") + '"><i></i>应用中心 ' + (status.app_center ? "已授权" : "未授权") + '</span><span class="state-pill ' + (status.docker ? "ok" : "muted") + '"><i></i>Docker ' + (status.docker ? "已授权" : "未授权") + "</span></div>"
+      : '<div class="fnos-tags" data-region="tags"><span class="state-pill muted"><i></i>尚未授权</span></div>';
+    const link = authorization
+      ? '<div class="fnos-auth" data-region="auth">' +
+          '<div class="inline-note">' + icon("info") + "<span>打开飞牛授权页并用管理员账号登录，确认授权后，把页面显示的一次性授权码填到下方。授权码 5 分钟内有效。</span></div>" +
+          '<div class="fnos-auth-link"><a class="btn btn-soft" href="' + esc(authorization) + '" target="_blank" rel="noopener noreferrer">' + icon("upload") + "打开飞牛授权页</a></div>" +
+          '<label class="field"><span>一次性授权码</span><input class="input" id="fnos-code" type="password" autocomplete="off" spellcheck="false" maxlength="256" placeholder="粘贴飞牛授权页显示的一次性授权码" value="' + esc(code) + '"' + disabled + "></label>" +
+          '<div class="fnos-actions"><button type="button" class="btn btn-primary" data-action="fnos-confirm"' + (busy ? " disabled" : "") + ">" + icon(busy === "confirm" ? "refresh" : "check") + (busy === "confirm" ? "授权中…" : "完成授权") + "</button></div>" +
+        "</div>"
+      : "";
+    const feedback = state.fnosError
+      ? '<div class="last-status error" data-region="feedback">' + icon("alert") + "<span>" + esc(state.fnosError) + "</span></div>"
+      : (state.fnosResult ? '<div class="last-status ok" data-region="feedback">' + icon("check") + "<span>" + esc(state.fnosResult) + "</span></div>" : "");
+    return '<section class="settings-card fnos-card">' +
+      '<div class="setting-title" data-region="title"><span class="setting-icon tone-accent">' + icon("app") + '</span><div><strong>飞牛授权</strong><p>通过飞牛管理员的一次性授权，启用飞牛应用中心与 Docker 控制。令牌只保存在这台 NAS 的本机目录。</p></div></div>' +
+      tags +
+      '<div class="form-grid" data-region="form">' +
+        '<label class="field span-2"><span>本机飞牛 HTTPS 地址</span><input class="input" id="fnos-url" type="url" autocomplete="off" spellcheck="false" maxlength="140" placeholder="例如 https://192.168.1.10:5667" value="' + esc(url) + '"' + disabled + "></label>" +
+      "</div>" +
+      '<label class="check-row" data-region="tls"><input type="checkbox" id="fnos-tls"' + (tlsInsecure ? " checked" : "") + disabled + '><span><strong>允许本机自签名证书</strong><small>飞牛默认的自签名 HTTPS 证书需要勾选。</small></span></label>' +
+      '<div class="fnos-actions" data-region="actions">' +
+        '<button type="button" class="btn btn-primary" data-action="fnos-begin"' + disabled + ">" + icon(busy === "begin" ? "refresh" : "right") + (busy === "begin" ? "生成中…" : (configured ? "重新授权" : "获取授权链接")) + "</button>" +
+        (configured
+          ? '<button type="button" class="btn btn-soft" data-action="fnos-check"' + disabled + ">" + icon(busy === "check" ? "refresh" : "refresh") + (busy === "check" ? "检测中…" : "测试连接") + "</button>" +
+            '<button type="button" class="btn btn-ghost danger-text" data-action="fnos-disconnect"' + disabled + ">" + icon("trash") + (busy === "disconnect" ? "断开中…" : "断开授权") + "</button>"
+          : "") +
+      "</div>" +
+      link +
+      feedback +
+    "</section>";
+  }
+
   views.settings = function (state) {
     const theme = state.themePref || "system";
     const themeOptions = [["system", "跟随系统", "monitor"], ["light", "浅色", "sun"], ["dark", "深色", "moon"]].map(function (item) {
@@ -400,9 +474,10 @@
     const user = state.user || {};
     const displayUser = user.username || (user.uid ? "UID " + user.uid : "—");
     return '<section class="page settings-page" aria-labelledby="page-title">' +
-      '<header class="page-head"><div><div class="eyebrow">PREFERENCES</div><h1 id="page-title">设置</h1><p class="page-sub">外观、失败通知与计划备份，都只保存在这台 NAS 上。</p></div></header>' +
-      '<div class="settings-grid">' +
+      '<header class="page-head" data-region="head"><div><div class="eyebrow">PREFERENCES</div><h1 id="page-title">设置</h1><p class="page-sub">外观、飞牛授权、失败通知与计划备份，都只保存在这台 NAS 上。</p></div></header>' +
+      '<div class="settings-grid" data-region="settings-grid">' +
         '<section class="settings-card"><div class="setting-title"><span class="setting-icon tone-pull">' + icon("sun") + '</span><div><strong>外观</strong><p>选择适合当前环境的配色，立即生效。</p></div></div><div class="theme-options" role="group" aria-label="外观主题">' + themeOptions + "</div></section>" +
+        fnosSettings(state) +
         '<section class="settings-card"><div class="bark-block">' + barkBody + "</div></section>" +
         '<section class="settings-card"><div class="setting-title"><span class="setting-icon tone-start">' + icon("download") + '</span><div><strong>计划备份</strong><p>导出全部计划为 JSON，或从备份文件恢复。导入的计划默认为未启用。</p></div></div>' +
           '<div class="backup-actions"><button type="button" class="btn btn-soft" data-action="export-plans">' + icon("download") + '导出计划</button><button type="button" class="btn btn-soft" data-action="import-plans">' + icon("upload") + '导入计划</button><input type="file" id="import-file" accept=".json,application/json" hidden></div>' +
@@ -411,7 +486,7 @@
           '<dl class="info-list"><div><dt>应用版本</dt><dd>v' + esc(state.version || FAS.VERSION) + ' <span class="mini-tag soft">Rust</span></dd></div><div><dt>当前账号</dt><dd>' + esc(displayUser) + '</dd></div><div><dt>NAS 时间</dt><dd>' + esc(FAS.dateTimeFull(state.clock || new Date())) + '</dd></div><div><dt>数据存储</dt><dd>SQLite · 仅保存在本机</dd></div></dl>' +
         "</section>" +
       "</div>" +
-      '<p class="settings-foot">定时启停 v' + esc(state.version || FAS.VERSION) + " · 独立 Rust 实现</p>" +
+      '<p class="settings-foot" data-region="foot">定时启停 v' + esc(state.version || FAS.VERSION) + " · 独立 Rust 实现</p>" +
     "</section>";
   };
 })();

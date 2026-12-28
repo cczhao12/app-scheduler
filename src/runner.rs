@@ -19,6 +19,8 @@ async fn execute_run(plan: Arc<Plan>, run: RunWork) {
     let mut results = run.results;
     let mut all_ok = true;
     let mut last_message = String::new();
+    // fnOS authorization is read once per run; it is re-checked on the next run.
+    let fnos = plan.fnos_connection().ok().flatten();
 
     for index in 0..results.len() {
         if !all_ok {
@@ -38,7 +40,7 @@ async fn execute_run(plan: Arc<Plan>, run: RunWork) {
             results[index].action.clone(),
             results[index].target.clone(),
         );
-        let outcome = execute_step(&kind, &action, &target).await;
+        let outcome = execute_step(&kind, &action, &target, fnos.as_ref()).await;
         let elapsed = step_started.elapsed().as_millis().min(i64::MAX as u128) as i64;
         let finished = iso(Local::now());
         match outcome {

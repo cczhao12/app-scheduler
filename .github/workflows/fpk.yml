@@ -56,6 +56,10 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo test --locked --target x86_64-unknown-linux-musl
 
+      - name: Stage verified fnos-cli runtime
+        shell: bash
+        run: python3 scripts/prepare-fnos-cli.py --app-directory fn-app-scheduler/app
+
       - name: Build and verify x86 FPK
         shell: bash
         env:
@@ -66,10 +70,10 @@ jobs:
       - name: Upload x86 FPK artifact (no release)
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fn-app-scheduler-0.2.0-x86
+          name: fn-app-scheduler-0.3.0-x86
           path: |
-            dist/fn-app-scheduler-0.2.0.fpk
-            dist/fn-app-scheduler-0.2.0.fpk.sha256
+            dist/fn-app-scheduler-0.3.0.fpk
+            dist/fn-app-scheduler-0.3.0.fpk.sha256
             dist/fpk-audit.json
           if-no-files-found: error
           retention-days: 14

@@ -3,7 +3,7 @@
   const FAS = (window.FAS = window.FAS || {});
   const PREFIX_MATCH = /^\/app\/fn-app-scheduler(?=\/|$)/.exec(window.location.pathname || "");
   FAS.API_ROOT = PREFIX_MATCH ? "/app/fn-app-scheduler" : "";
-  FAS.VERSION = "0.2.0";
+  FAS.VERSION = "0.3.0";
 
   const ICONS = {
     tasks: '<rect x="3" y="5" width="18" height="16" rx="4"/><path d="M8 3v4M16 3v4M3 10h18"/><path d="m9 15 2 2 4-4"/>',

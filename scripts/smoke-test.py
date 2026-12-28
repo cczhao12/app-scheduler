@@ -267,6 +267,23 @@ def main() -> int:
         assert bark.records[-1]["body"]["title"] == "定时启停测试通知"
         ok("Bark settings stay masked, reject silent server changes, and deliver a test push")
 
+        # 2b. fnOS authorization endpoints (no real fnos-cli or NAS required)
+        fnos = server.get("/api/fnos")
+        assert fnos["configured"] is False and fnos["url"] == "" and fnos["docker"] is False, fnos
+        assert server.state()["fnos"]["configured"] is False
+        status, body = server.post_status("/api/fnos/begin", {"url": "http://127.0.0.1:5667", "tls_insecure": False})
+        assert status == 400 and "HTTPS" in body["error"], body
+        status, body = server.post_status("/api/fnos/begin", {"url": "https://127.0.0.1:5667", "tls_insecure": False})
+        assert status == 400 and "HTTPS" in body["error"], body
+        status, body = server.post_status("/api/fnos/check", {})
+        assert status == 400 and "请先完成飞牛授权" in body["error"], body
+        status, body = server.post_status("/api/fnos/confirm", {"code": "abc"})
+        assert status == 400 and "重新生成" in body["error"], body
+        status, body = server.post_status("/api/fnos/disconnect", {})
+        assert status == 200 and body["configured"] is False, body
+        assert server.get("/api/targets/container")["ok"] is True
+        ok("fnOS authorization endpoints reject non-local targets and unauthenticated confirmation")
+
         # 3. Manual success and failure runs
         runs_before = len(bark.records)
         server.post(f"/api/tasks/{media_id}/run", {"trigger_id": None})

@@ -1,4 +1,5 @@
 mod exec;
+mod fnos;
 mod model;
 mod runner;
 mod schedule;
@@ -153,10 +154,7 @@ async fn run_socket(socket: PathBuf, db: PathBuf) -> Result<(), String> {
         UnixListener::bind(&socket).map_err(|error| format!("无法创建网关套接字：{error}"))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
         .map_err(|error| format!("无法设置网关套接字权限：{error}"))?;
-    let state = AppState {
-        plan: plan.clone(),
-        local_mode: false,
-    };
+    let state = AppState::new(plan.clone(), false);
     spawn_background(plan);
     println!("fn-app-scheduler {VERSION} listening on unix:{socket:?}");
     let result = axum::serve(GatewayListener { inner: listener }, app_router(state))
@@ -171,10 +169,7 @@ async fn run_tcp(address: SocketAddr, db: PathBuf) -> Result<(), String> {
     let listener = TcpListener::bind(address)
         .await
         .map_err(|error| format!("无法监听 {address}：{error}"))?;
-    let state = AppState {
-        plan: plan.clone(),
-        local_mode: true,
-    };
+    let state = AppState::new(plan.clone(), true);
     spawn_background(plan);
     println!("fn-app-scheduler {VERSION} listening on http://{address} (local development mode)");
     axum::serve(listener, app_router(state))

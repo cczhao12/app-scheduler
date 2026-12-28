@@ -33,6 +33,14 @@ BIN="target/$TARGET/release/scheduler-server"
 [ -f "$BIN" ] || { echo "missing release binary: $BIN" >&2; exit 1; }
 install -Dm0755 "$BIN" fn-app-scheduler/app/bin/scheduler-server
 
+# fnOS authorization and authorized app/Docker calls go through the pinned
+# fnos-cli binary shipped next to scheduler-server.
+FNOS_CLI="fn-app-scheduler/app/vendor/fnos-cli/linux-x64"
+if [ ! -x "$FNOS_CLI" ]; then
+    python3 scripts/prepare-fnos-cli.py --app-directory fn-app-scheduler/app
+fi
+[ -x "$FNOS_CLI" ] || { echo "missing fnos-cli runtime: $FNOS_CLI" >&2; exit 1; }
+
 rm -f -- fn-app-scheduler.fpk
 "$FNPACK_BIN" build --directory fn-app-scheduler
 [ -f fn-app-scheduler.fpk ] || { echo "fnpack did not produce fn-app-scheduler.fpk" >&2; exit 1; }

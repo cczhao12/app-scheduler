@@ -23,9 +23,13 @@
   const state = {
     tasks: [], runs: [], clock: "", version: FAS.VERSION, user: null,
     page: "tasks", filter: "all", search: "", runFilter: "all",
+    renderedPage: "",
+    expandedTasks: new Set(),
     targets: { app: null, container: null }, targetErrors: {}, targetStates: {},
     preview: null, previewLoading: false, previewError: "", previewMoreLoading: false,
     bark: null, barkDraft: null, barkBusy: "", barkDirty: false, barkLoaded: false, barkLoading: false,
+    fnos: null, fnosLoaded: false, fnosLoading: false, fnosBusy: "", fnosError: "", fnosResult: "",
+    fnosAuthorization: "", fnosCode: "", fnosUrl: null, fnosTls: null,
     themePref: storedTheme(),
     error: "", loading: true, lastLoaded: 0, refreshInFlight: false,
   };
@@ -102,24 +106,160 @@
     } catch (error) { /* ignore */ }
   }
 
+  // ---------- In-place DOM updates ----------
+  // Data refreshes run every few seconds. Replacing #main's HTML each time
+  // recreated the whole page, which replayed the page-in animation and made the
+  // page visibly jump while the user was wheel-scrolling the task list. The
+  // helpers below patch the existing DOM in place instead: unchanged nodes are
+  // never recreated, and only a real page switch renders a fresh page.
+  const ATOMIC_TAGS = { SVG: true, INPUT: true, TEXTAREA: true, SELECT: true, IMG: true, BR: true, HR: true };
+
+  function syncAttributes(current, next) {
+    let changed = false;
+    for (const attr of Array.from(current.attributes)) {
+      if (!next.hasAttribute(attr.name)) { current.removeAttribute(attr.name); changed = true; }
+    }
+    for (const attr of Array.from(next.attributes)) {
+      if (current.getAttribute(attr.name) !== attr.value) { current.setAttribute(attr.name, attr.value); changed = true; }
+    }
+    return changed;
+  }
+
+  function morphNode(current, next) {
+    if (current.nodeType !== next.nodeType) return next.cloneNode(true);
+    if (current.nodeType === 3) {
+      if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
+      return current;
+    }
+    if (current.nodeType !== 1) return current;
+    if (current.tagName !== next.tagName) return next.cloneNode(true);
+    syncAttributes(current, next);
+    if (ATOMIC_TAGS[current.tagName]) return current;
+    morphChildren(current, next);
+    return current;
+  }
+
+  function regionOf(node) {
+    return node && node.nodeType === 1 ? node.getAttribute("data-region") : null;
+  }
+
+  function morphPositional(current, nextNodes) {
+    const currentNodes = Array.from(current.childNodes);
+    const max = Math.max(currentNodes.length, nextNodes.length);
+    for (let i = 0; i < max; i++) {
+      const existing = currentNodes[i];
+      const incoming = nextNodes[i];
+      if (!existing) { current.appendChild(incoming.cloneNode(true)); continue; }
+      if (!incoming) { existing.remove(); continue; }
+      const result = morphNode(existing, incoming);
+      if (result !== existing) current.replaceChild(result, existing);
+    }
+  }
+
+  function morphChildren(current, next) {
+    if (current.id === "task-list") { syncTaskList(current, next); return; }
+    const nextNodes = Array.from(next.childNodes);
+    // Sections that carry data-region are matched by name, so optional blocks
+    // (banners, toolbars) can appear or disappear without shifting their siblings.
+    const useRegions = nextNodes.length > 0 && nextNodes.every(function (node) { return node.nodeType === 1 && regionOf(node); });
+    if (!useRegions) { morphPositional(current, nextNodes); return; }
+    const existing = new Map();
+    Array.from(current.children).forEach(function (el) { const region = regionOf(el); if (region) existing.set(region, el); });
+    const wanted = new Set(nextNodes.map(regionOf));
+    Array.from(current.children).forEach(function (el) {
+      const region = regionOf(el);
+      if (!region || !wanted.has(region)) el.remove();
+    });
+    nextNodes.forEach(function (node, index) {
+      const region = regionOf(node);
+      let el = existing.get(region);
+      if (el) morphNode(el, node); else el = node.cloneNode(true);
+      const at = current.children[index] || null;
+      if (el !== at) current.insertBefore(el, at);
+    });
+  }
+
+  function isTaskCard(node) {
+    return node.nodeType === 1 && node.tagName === "ARTICLE" && node.classList.contains("task-card");
+  }
+
+  // Keyed by task id so cards keep their DOM identity while their content,
+  // order or expanded state changes.
+  function syncTaskList(current, next) {
+    const nextCards = Array.from(next.children);
+    if (!nextCards.length || !nextCards.every(isTaskCard)) {
+      // Empty state, skeleton or "no match" block.
+      if (current.innerHTML !== next.innerHTML) current.innerHTML = next.innerHTML;
+      return;
+    }
+    const wanted = new Map();
+    nextCards.forEach(function (card) { wanted.set(card.getAttribute("data-task-id"), card); });
+    Array.from(current.children).forEach(function (child) {
+      if (!isTaskCard(child) || !wanted.has(child.getAttribute("data-task-id"))) child.remove();
+    });
+    nextCards.forEach(function (card, index) {
+      const id = card.getAttribute("data-task-id");
+      let existing = null;
+      for (const child of Array.from(current.children)) {
+        if (isTaskCard(child) && child.getAttribute("data-task-id") === id) { existing = child; break; }
+      }
+      if (existing) {
+        morphNode(existing, card);
+      } else {
+        existing = card.cloneNode(true);
+      }
+      const at = current.children[index] || null;
+      if (existing !== at) current.insertBefore(existing, at);
+    });
+  }
+
+  function patchPage(main, html) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const next = template.content.firstElementChild;
+    if (!next) return;
+    const current = main.firstElementChild;
+    if (!current || current.tagName !== next.tagName) {
+      main.replaceChildren(next);
+      return;
+    }
+    morphNode(current, next);
+  }
+
   function render() {
-    if (!document.getElementById("main")) return;
+    const main = document.getElementById("main");
+    if (!main) return;
     updateChrome();
     if (FAS.sheet.open) return;
     const focus = rememberFocus();
-    const main = document.getElementById("main");
+    const page = state.page;
     let html;
-    if (state.page === "preview") html = views.preview(state);
-    else if (state.page === "runs") html = views.runs(state);
-    else if (state.page === "settings") html = views.settings(state);
+    if (page === "preview") html = views.preview(state);
+    else if (page === "runs") html = views.runs(state);
+    else if (page === "settings") html = views.settings(state);
     else html = views.tasks(state);
-    main.innerHTML = html;
+    if (state.renderedPage !== page || !main.firstElementChild) {
+      // A real page switch: mount the page once so its entrance animation plays.
+      state.renderedPage = page;
+      main.innerHTML = html;
+    } else {
+      patchPage(main, html);
+    }
     restoreFocus(focus);
   }
 
   function renderTaskList() {
     const el = document.getElementById("task-list");
-    if (el && state.page === "tasks" && !FAS.sheet.open) el.innerHTML = views.taskList(state);
+    if (!el || state.page !== "tasks" || FAS.sheet.open) return;
+    const template = document.createElement("template");
+    template.innerHTML = views.taskList(state);
+    syncTaskList(el, template.content);
+  }
+
+  function toggleExpand(id) {
+    if (state.expandedTasks.has(id)) state.expandedTasks.delete(id);
+    else state.expandedTasks.add(id);
+    renderTaskList();
   }
 
   function resetBarkDraft() {
@@ -201,9 +341,12 @@
       state.clock = snapshot.clock || "";
       state.version = snapshot.version || FAS.VERSION;
       state.user = snapshot.user || null;
+      if (snapshot.fnos) state.fnos = snapshot.fnos;
       state.error = "";
       state.lastLoaded = Date.now();
       state.loading = false;
+      const alive = new Set(state.tasks.map(function (task) { return task.id; }));
+      Array.from(state.expandedTasks).forEach(function (id) { if (!alive.has(id)) state.expandedTasks.delete(id); });
       const kinds = new Set();
       state.tasks.forEach(function (task) {
         (task.steps || []).forEach(function (step) { if (step.kind === "app" || step.kind === "container") kinds.add(step.kind); });
@@ -242,6 +385,98 @@
     } finally {
       state.barkLoading = false;
       if (state.page === "settings" && !FAS.sheet.open) render();
+    }
+  }
+
+  function isIpHost(hostname) {
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || (hostname.indexOf(":") !== -1 && hostname.indexOf("[") === 0);
+  }
+
+  function applyFnos(status) {
+    state.fnos = status;
+    state.fnosLoaded = true;
+    if (status.url) {
+      state.fnosUrl = status.url;
+      state.fnosTls = Boolean(status.tls_insecure);
+    } else if (state.fnosUrl == null) {
+      // Ask the NAS itself by default when the page is opened through its HTTPS address.
+      const local = window.location.protocol === "https:" && isIpHost(window.location.hostname || "");
+      state.fnosUrl = local ? window.location.origin : "";
+      if (state.fnosTls == null) state.fnosTls = local;
+    }
+  }
+
+  async function loadFnos(force) {
+    if (state.fnosLoading) return;
+    if (state.fnosLoaded && !force) return;
+    state.fnosLoading = true;
+    try {
+      applyFnos(await FAS.api("fnos"));
+    } catch (error) {
+      if (!state.fnos) state.fnosError = error.message || "无法读取飞牛授权状态";
+    } finally {
+      state.fnosLoading = false;
+      if (state.page === "settings" && !FAS.sheet.open) render();
+    }
+  }
+
+  function fnosMessage(message) {
+    state.fnosError = "";
+    state.fnosResult = "";
+    if (message) state.fnosError = message;
+  }
+
+  async function handleFnos(action) {
+    if (state.fnosBusy) return;
+    if (action === "begin") {
+      const url = (state.fnosUrl || "").trim();
+      state.fnosUrl = url;
+      if (!url) { fnosMessage("请输入这台 NAS 的本机 HTTPS 地址，例如 https://192.168.1.10:5667"); render(); return; }
+    } else if (action === "confirm") {
+      const code = (state.fnosCode || "").trim();
+      state.fnosCode = code;
+      if (!code) { fnosMessage("请填写飞牛授权页显示的一次性授权码"); render(); return; }
+    }
+    state.fnosBusy = action;
+    state.fnosError = "";
+    state.fnosResult = "";
+    render();
+    try {
+      if (action === "begin") {
+        const result = await FAS.api("fnos/begin", { url: state.fnosUrl, tls_insecure: Boolean(state.fnosTls) });
+        state.fnosAuthorization = result.authorization_url || "";
+        state.fnosCode = "";
+        state.fnosResult = "";
+      } else if (action === "confirm") {
+        const result = await FAS.api("fnos/confirm", { code: state.fnosCode });
+        state.fnosAuthorization = "";
+        state.fnosCode = "";
+        applyFnos(result);
+        state.fnosResult = "飞牛授权成功" + (typeof result.count === "number" ? "，已读取 " + result.count + " 个容器" : "");
+        FAS.toast("飞牛授权成功", "success");
+        loadState({ silent: true });
+      } else if (action === "check") {
+        const result = await FAS.api("fnos/check", {});
+        applyFnos(result);
+        state.fnosResult = typeof result.count === "number"
+          ? "连接正常：已读取 " + result.count + " 个容器"
+          : (result.app_center ? "应用中心连接正常" : "连接正常");
+        FAS.toast("飞牛连接正常", "success");
+      } else if (action === "disconnect") {
+        const result = await FAS.api("fnos/disconnect", {});
+        state.fnosAuthorization = "";
+        state.fnosCode = "";
+        applyFnos(result);
+        state.fnosResult = "已断开飞牛授权";
+        FAS.toast("已断开飞牛授权", "success");
+        loadState({ silent: true });
+      }
+      state.fnosBusy = "";
+      render();
+    } catch (error) {
+      state.fnosBusy = "";
+      state.fnosError = error.message || "飞牛授权操作失败";
+      render();
     }
   }
 
@@ -292,6 +527,7 @@
     if (page === "settings") {
       if (state.barkLoaded && !state.barkDirty) resetBarkDraft();
       if (!state.barkLoaded && !state.barkLoading) loadBark(false);
+      if (!state.fnosBusy) loadFnos(true);
     }
     if (page === "preview" && !state.preview) state.previewLoading = true;
     render();
@@ -614,6 +850,18 @@
     else if (action === "clear-filters") { state.filter = "all"; state.search = ""; render(); }
     else if (action === "run-filter") { state.runFilter = button.dataset.filter; render(); }
     else if (action === "toggle-task" && task) toggleTask(task);
+    else if (action === "toggle-expand" && task) toggleExpand(task.id);
+    else if (action === "fnos-begin" || action === "fnos-confirm" || action === "fnos-check") handleFnos(action.slice(5));
+    else if (action === "fnos-disconnect") {
+      FAS.confirm({
+        title: "断开飞牛授权？", icon: "alert", tone: "danger", confirmText: "断开授权",
+        message: "断开后将清除本机保存的飞牛授权令牌，飞牛应用与 Docker 容器的定时启停会因缺少授权而失败。",
+        onConfirm: async function () {
+          await handleFnos("disconnect");
+          window.setTimeout(function () { if (!FAS.sheet.open && state.page === "settings") render(); }, 230);
+        },
+      });
+    }
     else if (action === "run-task" && task) openRunSheet(task);
     else if (action === "edit-task" && task) FAS.openTaskEditor(task);
     else if (action === "more-task" && task) openMoreSheet(task);
@@ -657,6 +905,10 @@
     if (el.id === "task-search") {
       state.search = el.value;
       renderTaskList();
+    } else if (el.id === "fnos-url") {
+      state.fnosUrl = el.value;
+    } else if (el.id === "fnos-code") {
+      state.fnosCode = el.value;
     } else if (el.id && el.id.indexOf("bark-") === 0) {
       state.barkDirty = true;
     }
@@ -668,6 +920,8 @@
       const file = el.files && el.files[0];
       el.value = "";
       importFile(file);
+    } else if (el.id === "fnos-tls") {
+      state.fnosTls = Boolean(el.checked);
     } else if (el.id && el.id.indexOf("bark-") === 0) {
       state.barkDirty = true;
       if (el.id === "bark-level") syncBarkDraft();
@@ -719,7 +973,7 @@
     render();
     loadState({ silent: true }).then(function () {
       if (state.page === "preview") loadPreview(false);
-      if (state.page === "settings") loadBark(false);
+      if (state.page === "settings") { loadBark(false); if (!state.fnosBusy) loadFnos(true); }
     });
   }
 

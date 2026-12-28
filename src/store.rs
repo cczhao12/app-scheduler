@@ -1,4 +1,5 @@
 use crate::exec::clean_output;
+use crate::fnos::{self, FnosConnection};
 use crate::model::{
     block_reason, legacy_workflow, validate_plan, Step, TaskRecord, Workflow, MAX_TASKS,
 };
@@ -135,8 +136,9 @@ fn create_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             tx.execute(&format!("ALTER TABLE runs ADD COLUMN {column} {kind}"), [])?;
         }
     }
-    // The Rust edition intentionally has no webhook or router module. Remove
-    // credentials and configuration left behind by those upstream features.
+    // Remove credentials and configuration left behind by upstream features that
+    // this edition does not use. The fnOS authorization written below uses its
+    // own `fnos_connection` key and its tokens live in the CLI session directory.
     tx.execute_batch(
         "DROP TABLE IF EXISTS notification_preferences;
          DROP TABLE IF EXISTS notification_destinations;
@@ -305,9 +307,18 @@ fn write_task_values(
 impl Plan {
     pub fn open(path: &Path) -> Result<Plan, String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("无法创建数据目录：{error}"))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("无法创建数据目录：{error}"))?;
+            }
         }
+        // The authorized fnOS CLI session lives next to the database
+        // (`$TRIM_PKGVAR/fnos-cli`), never inside the database itself.
+        let fnos_dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("fnos-cli"),
+            _ => std::path::PathBuf::from("fnos-cli"),
+        };
+        fnos::set_config_dir(fnos_dir);
         let mut conn = Connection::open(path).map_err(dbe)?;
         conn.busy_timeout(StdDuration::from_secs(10)).map_err(dbe)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
@@ -384,11 +395,16 @@ impl Plan {
                 "next_run": next_run,
             }));
         }
+        let fnos = match self.fnos_connection_locked(&conn) {
+            Ok(Some(connection)) => connection.view(),
+            _ => fnos::disconnected_view(),
+        };
         Ok(json!({
             "tasks": task_rows,
             "runs": runs,
             "clock": iso(now),
             "version": VERSION,
+            "fnos": fnos,
         }))
     }
 
@@ -962,6 +978,63 @@ impl Plan {
         }
         tx.commit().map_err(dbe)?;
         Ok(validated.len())
+    }
+
+    fn fnos_connection_locked(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<FnosConnection>, String> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM scheduler_state WHERE key='fnos_connection'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(dbe)?;
+        Ok(raw
+            .and_then(|text| serde_json::from_str::<FnosConnection>(&text).ok())
+            .filter(|connection| !connection.url.trim().is_empty()))
+    }
+
+    /// Returns the saved fnOS authorization target (if any).
+    pub fn fnos_connection(&self) -> Result<Option<FnosConnection>, String> {
+        let conn = self.db.lock().map_err(|_| DB_ERROR.to_string())?;
+        self.fnos_connection_locked(&conn)
+    }
+
+    pub fn fnos_view(&self) -> Result<Value, String> {
+        Ok(self
+            .fnos_connection()?
+            .map(|connection| connection.view())
+            .unwrap_or_else(fnos::disconnected_view))
+    }
+
+    /// Persists the authorization target and its verified scopes, or clears it.
+    pub fn save_fnos_connection(
+        &self,
+        connection: Option<&FnosConnection>,
+    ) -> Result<(), String> {
+        let conn = self.db.lock().map_err(|_| DB_ERROR.to_string())?;
+        match connection {
+            Some(connection) => {
+                let value = serde_json::to_string(connection)
+                    .map_err(|_| "无法保存飞牛授权设置".to_string())?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO scheduler_state (key,value) VALUES ('fnos_connection',?)",
+                    params![value],
+                )
+                .map_err(dbe)?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM scheduler_state WHERE key='fnos_connection'",
+                    [],
+                )
+                .map_err(dbe)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn bark_settings(&self) -> Result<BarkSettings, String> {

@@ -25,9 +25,15 @@ REQUIRED_OUTER = {
     "wizard/uninstall", "ICON.PNG", "ICON_256.PNG",
 }
 REQUIRED_INNER = {
-    "bin/scheduler-server", "ui/config", "ui/images/icon_64.png", "ui/images/icon_256.png",
-    "config/privilege", "config/resource",
+    "bin/scheduler-server", "vendor/fnos-cli/linux-x64", "ui/config",
+    "ui/images/icon_64.png", "ui/images/icon_256.png", "config/privilege", "config/resource",
 }
+FNOS_CLI_NAME = "vendor/fnos-cli/linux-x64"
+FNOS_CLI_VERSION = "0.7.0"
+FNOS_CLI_SIZE = 7664856
+FNOS_CLI_SHA256 = "6d4d110cf3aedc0e5d5c6df305de1c0e9b4342547a8f2294fce4e63e135aea38"
+FNOS_NOTICES = ("vendor/fnos-cli/LICENSE", "vendor/fnos-cli/THIRD_PARTY_NOTICES.txt")
+ALLOWED_ELF = {"bin/scheduler-server", FNOS_CLI_NAME}
 FORBIDDEN_NAMES = {".env", ".git", ".DS_Store", "id_rsa", "credentials.json", "secrets.json"}
 FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 
@@ -178,6 +184,7 @@ def main() -> int:
 
     inner_members: dict[str, tarfile.TarInfo] = {}
     binary = b""
+    fnos_cli = b""
     if app_bytes:
         try:
             with tarfile.open(fileobj=io.BytesIO(app_bytes), mode="r:gz") as inner:
@@ -192,17 +199,19 @@ def main() -> int:
                     inner_members[member.name] = member
                     if member.isfile() and member.name == "bin/scheduler-server":
                         binary = inner.extractfile(member).read()
+                    if member.isfile() and member.name == FNOS_CLI_NAME:
+                        fnos_cli = inner.extractfile(member).read()
                     if member.isfile() and member.name == "ui/config":
                         ui_config_text = inner.extractfile(member).read().decode("utf-8")
                 missing = sorted(REQUIRED_INNER - set(inner_members))
                 if missing:
                     fail(errors, f"inner archive is missing: {', '.join(missing)}")
-                for name in ("bin/scheduler-server", "ui/images/icon_64.png", "ui/images/icon_256.png",
-                             "ui/config"):
+                for name in ("bin/scheduler-server", FNOS_CLI_NAME, "ui/images/icon_64.png",
+                             "ui/images/icon_256.png", "ui/config"):
                     member = inner_members.get(name)
                     if member is None:
                         continue
-                    expected_mode = 0o755 if name == "bin/scheduler-server" else 0o644
+                    expected_mode = 0o755 if name in ALLOWED_ELF else 0o644
                     if (member.mode & 0o777) != expected_mode:
                         fail(errors, f"{name} mode is {oct(member.mode & 0o777)}, expected {oct(expected_mode)}")
                 if "bin/scheduler-server" in inner_members:
@@ -211,14 +220,28 @@ def main() -> int:
                         fail(errors, f"binary is unexpectedly large: {member.size} bytes")
                     if member.size < 500_000:
                         fail(errors, f"binary is unexpectedly small: {member.size} bytes")
-                # only the server binary may be an ELF in this package
+                for name in FNOS_NOTICES:
+                    if name not in inner_members:
+                        fail(errors, f"inner archive is missing the fnos-cli notice: {name}")
+                # Only the scheduler and the pinned fnos-cli runtime may be ELF binaries.
                 for name, member in inner_members.items():
-                    if member.isfile() and name != "bin/scheduler-server":
+                    if member.isfile() and name not in ALLOWED_ELF:
                         head = inner.extractfile(member).read(4)
                         if head == b"\x7fELF":
                             fail(errors, f"unexpected extra ELF binary: {name}")
         except (tarfile.TarError, OSError, EOFError) as error:
             fail(errors, f"cannot open inner app.tgz: {error}")
+
+    if fnos_cli:
+        fnos_info = elf_info(fnos_cli)
+        audit["fnos_cli"] = dict(
+            fnos_info, version=FNOS_CLI_VERSION, size_bytes=len(fnos_cli),
+            sha256=hashlib.sha256(fnos_cli).hexdigest(),
+        )
+        if len(fnos_cli) != FNOS_CLI_SIZE or audit["fnos_cli"]["sha256"] != FNOS_CLI_SHA256:
+            fail(errors, "fnos-cli runtime does not match the pinned size/SHA-256")
+        if not fnos_info.get("is_elf") or fnos_info.get("machine") != 62:
+            fail(errors, "fnos-cli runtime must be an x86_64 ELF binary")
 
     if binary:
         info = elf_info(binary)
@@ -268,7 +291,9 @@ def main() -> int:
         if "app.sock" not in cmd_main or "plan.sqlite3" not in cmd_main:
             fail(errors, "cmd/main must manage app.sock and plan.sqlite3")
         if "fnos-cli" not in cmd_main:
-            warnings.append("cmd/main does not mention legacy OAuth cleanup")
+            fail(errors, "cmd/main must prepare the fnos-cli authorization session directory")
+        elif "rm -rf" in cmd_main:
+            fail(errors, "cmd/main must keep the fnos-cli authorization session directory")
 
     audit["outer_members"] = sorted(outer_members)
     audit["inner_members"] = sorted(inner_members)

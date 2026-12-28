@@ -1,4 +1,5 @@
 use crate::exec::{app_states, container_states, list_apps, list_containers, send_bark};
+use crate::fnos::{self, FnosConnection};
 use crate::model::is_valid_id;
 use crate::schedule::parse_local;
 use crate::store::{Plan, VERSION};
@@ -29,10 +30,36 @@ static EDITOR_JS: &str = include_str!("../web/editor.js");
 static APP_JS: &str = include_str!("../web/app.js");
 static ICON_PNG: &[u8] = include_bytes!("../web/icon.png");
 
+/// A device authorization that has been started but not confirmed yet.
+#[derive(Clone, Debug)]
+pub struct FnosPending {
+    pub owner: String,
+    pub url: String,
+    pub tls_insecure: bool,
+    pub expires: std::time::Instant,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub plan: Arc<Plan>,
     pub local_mode: bool,
+    pub fnos_pending: Arc<std::sync::Mutex<Option<FnosPending>>>,
+    pub fnos_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AppState {
+    pub fn new(plan: Arc<Plan>, local_mode: bool) -> Self {
+        AppState {
+            plan,
+            local_mode,
+            fnos_pending: Arc::new(std::sync::Mutex::new(None)),
+            fnos_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    fn fnos_connection(&self) -> Result<Option<FnosConnection>, ApiError> {
+        self.plan.fnos_connection().map_err(ApiError::from_store)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -305,13 +332,153 @@ async fn test_bark(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
         .map_err(ApiError::from_store)
 }
 
+fn fnos_status_with(
+    state: &AppState,
+    access: Option<&fnos::Access>,
+) -> Result<Value, ApiError> {
+    let mut view = state.plan.fnos_view().map_err(ApiError::from_store)?;
+    if let Some(access) = access {
+        if let Some(object) = view.as_object_mut() {
+            object.insert("app_center".to_string(), json!(access.app_center));
+            object.insert("docker".to_string(), json!(access.docker));
+            object.insert("count".to_string(), json!(access.count));
+        }
+    }
+    Ok(view)
+}
+
+async fn get_fnos(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    state
+        .plan
+        .fnos_view()
+        .map(Json)
+        .map_err(ApiError::from_store)
+}
+
+async fn fnos_begin(
+    State(state): State<AppState>,
+    Extension(owner): Extension<Owner>,
+    Json(data): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let url = data
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let tls_insecure = match data.get("tls_insecure") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(ApiError::bad("证书选项无效")),
+    };
+    let _guard = state.fnos_lock.lock().await;
+    // Validates the NAS-local HTTPS address before anything is sent.
+    let address = fnos::local_address(&url).map_err(ApiError::bad)?;
+    let authorization_url = fnos::begin(&address.url, tls_insecure)
+        .await
+        .map_err(ApiError::bad)?;
+    let pending = FnosPending {
+        owner: owner.uid.clone(),
+        url: address.url,
+        tls_insecure,
+        expires: std::time::Instant::now() + std::time::Duration::from_secs(300),
+    };
+    match state.fnos_pending.lock() {
+        Ok(mut slot) => *slot = Some(pending),
+        Err(_) => return Err(ApiError::bad("无法保存飞牛授权请求，请重试")),
+    }
+    Ok(Json(json!({ "authorization_url": authorization_url })))
+}
+
+async fn fnos_confirm(
+    State(state): State<AppState>,
+    Extension(owner): Extension<Owner>,
+    Json(data): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let code = data
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let _guard = state.fnos_lock.lock().await;
+    let pending = {
+        let slot = state
+            .fnos_pending
+            .lock()
+            .map_err(|_| ApiError::bad("请重新生成飞牛授权链接"))?;
+        match slot.as_ref() {
+            Some(pending)
+                if pending.owner == owner.uid && pending.expires > std::time::Instant::now() =>
+            {
+                pending.clone()
+            }
+            _ => return Err(ApiError::bad("请重新生成飞牛授权链接")),
+        }
+    };
+    fnos::confirm(&pending.url, pending.tls_insecure, &code)
+        .await
+        .map_err(ApiError::bad)?;
+    if let Ok(mut slot) = state.fnos_pending.lock() {
+        *slot = None;
+    }
+    let access = fnos::check_access(&pending.url, pending.tls_insecure)
+        .await
+        .map_err(ApiError::bad)?;
+    let connection = FnosConnection {
+        url: pending.url.clone(),
+        tls_insecure: pending.tls_insecure,
+        app_center: access.app_center,
+        docker: access.docker,
+    };
+    state
+        .plan
+        .save_fnos_connection(Some(&connection))
+        .map_err(ApiError::from_store)?;
+    Ok(Json(fnos_status_with(&state, Some(&access))?))
+}
+
+async fn fnos_check(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let _guard = state.fnos_lock.lock().await;
+    let connection = state
+        .fnos_connection()?
+        .ok_or_else(|| ApiError::bad("请先完成飞牛授权"))?;
+    let access = fnos::check_access(&connection.url, connection.tls_insecure)
+        .await
+        .map_err(ApiError::bad)?;
+    let mut updated = connection.clone();
+    updated.app_center = updated.app_center || access.app_center;
+    updated.docker = updated.docker || access.docker;
+    if updated != connection {
+        state
+            .plan
+            .save_fnos_connection(Some(&updated))
+            .map_err(ApiError::from_store)?;
+    }
+    Ok(Json(fnos_status_with(&state, Some(&access))?))
+}
+
+async fn fnos_disconnect(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let _guard = state.fnos_lock.lock().await;
+    state
+        .plan
+        .save_fnos_connection(None)
+        .map_err(ApiError::from_store)?;
+    if let Ok(mut slot) = state.fnos_pending.lock() {
+        *slot = None;
+    }
+    fnos::logout().await;
+    Ok(Json(fnos::disconnected_view()))
+}
+
 async fn get_targets(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path(kind): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let connection = state.fnos_connection()?;
     let items = match kind.as_str() {
         "app" => list_apps(),
-        "container" => list_containers().await,
+        "container" => list_containers(connection.as_ref()).await,
         _ => return Err(ApiError::bad("不支持的目标类型")),
     };
     Ok(Json(match items {
@@ -353,9 +520,14 @@ async fn get_target_states(
     if ids.is_empty() {
         return Ok(Json(json!({ "items": [] })));
     }
+    let connection = state.fnos_connection()?;
     let items = match kind.as_str() {
-        "app" => app_states(&ids).await.map_err(ApiError::from_store)?,
-        "container" => container_states(&ids).await.map_err(ApiError::from_store)?,
+        "app" => app_states(&ids, connection.as_ref())
+            .await
+            .map_err(ApiError::from_store)?,
+        "container" => container_states(&ids, connection.as_ref())
+            .await
+            .map_err(ApiError::from_store)?,
         _ => return Err(ApiError::bad("不支持的目标类型")),
     };
     Ok(Json(json!({ "items": items })))
@@ -483,6 +655,11 @@ fn api_router(state: AppState) -> Router<AppState> {
         .route("/preview", get(get_preview))
         .route("/bark", get(get_bark).post(save_bark))
         .route("/bark/test", post(test_bark))
+        .route("/fnos", get(get_fnos))
+        .route("/fnos/begin", post(fnos_begin))
+        .route("/fnos/confirm", post(fnos_confirm))
+        .route("/fnos/check", post(fnos_check))
+        .route("/fnos/disconnect", post(fnos_disconnect))
         .route("/targets/{kind}", get(get_targets))
         .route("/target-states/{kind}", get(get_target_states))
         .route("/tasks", post(create_task))

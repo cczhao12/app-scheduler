@@ -1,4 +1,5 @@
 use crate::exec::{clean_output, failure_text, normalize_bark_server, validate_device_key};
+use crate::fnos;
 use crate::model::{block_reason, validate_plan, Step, TaskRecord, Trigger, Workflow};
 use crate::schedule::{
     daily_window, manual_keys, next_scheduled, preview_events, recovery_step, selected_steps,
@@ -511,4 +512,169 @@ fn migrates_upstream_database_and_removes_legacy_secrets() {
         )
         .unwrap();
     assert_eq!(bark_key, "");
+}
+
+#[test]
+fn rejects_non_local_or_non_https_fnos_authorization_addresses() {
+    for invalid in [
+        "",
+        "http://192.168.1.10:5667",
+        "https://127.0.0.1:5667",
+        "https://[::1]:5667",
+        "https://0.0.0.0:5667",
+        "https://169.254.169.254:5667",
+        "https://224.0.0.1:5667",
+        "https://example.com:5667",
+        "https://user:pass@192.168.1.10:5667",
+        "https://192.168.1.10:5667/path",
+        "https://192.168.1.10:5667/?next=1",
+        "https://192.168.1.10:5667/#frag",
+        "https://192.168.1.10:5667\n",
+    ] {
+        assert!(fnos::local_address(invalid).is_err(), "accepted {invalid:?}");
+    }
+    let error = fnos::local_address("http://192.168.1.10:5667").unwrap_err();
+    assert!(error.contains("HTTPS"));
+}
+
+#[test]
+fn unwraps_fnos_cli_envelopes_and_container_rows() {
+    assert_eq!(
+        fnos::extract_list(&json!([{"name": "a"}])).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        fnos::extract_list(&json!({"list": [{"appName": "trim.media"}]}))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fnos::extract_list(&json!({"result": "succ", "data": [1, 2]}))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        fnos::extract_list(&json!({"data": {"containers": [1]}}))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(fnos::extract_list(&json!({"result": "succ"})).is_none());
+    assert!(fnos::extract_list(&json!({"result": "succ", "data": []})).is_some());
+
+    assert_eq!(
+        fnos::extract_object(&json!({"appName": "trim.media", "status": "running"}))
+            .unwrap()["status"],
+        "running"
+    );
+    assert_eq!(
+        fnos::extract_object(&json!({"data": {"appName": "qbittorrent"}})).unwrap()["appName"],
+        "qbittorrent"
+    );
+    assert_eq!(
+        fnos::extract_object(&json!({"data": [{"Id": "abcdef012345"}]})).unwrap()["Id"],
+        "abcdef012345"
+    );
+
+    let rows = fnos::container_rows(&json!({
+        "items": [
+            {"name": "moviebox", "id": "abcdef0123456789", "state": "running", "image": "linuxserver/emby:latest"},
+            {"Name": "/qbittorrent", "Id": "ABCDEF012345", "State": {"Status": "Running"}, "Image": "qbittorrent"},
+            {"name": "bad name", "id": "abcdef0123456789", "state": "running"},
+            {"name": "no-id", "id": "xyz", "state": "running"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "moviebox");
+    assert_eq!(rows[0].container_id, "abcdef0123456789");
+    assert_eq!(rows[0].image, "linuxserver/emby:latest");
+    assert_eq!(rows[0].state, "running");
+    assert!(fnos::container_rows(&json!([{"name": "???"}])).is_err());
+    assert!(fnos::container_rows(&json!({"result": "succ"})).is_err());
+
+    let dict_rows = fnos::container_rows(&json!({
+        "data": [{"Names": ["/web"], "Id": "0123456789ab", "state": {"status": "Exited"}, "Image": "nginx"}]
+    }))
+    .unwrap();
+    assert_eq!(dict_rows.len(), 1);
+    assert_eq!(dict_rows[0].id, "web");
+    assert_eq!(dict_rows[0].state, "exited");
+}
+
+#[test]
+fn reads_container_state_from_inspect_payloads() {
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Status": "running", "Running": true}})),
+        "running"
+    );
+    assert_eq!(
+        fnos::inspected_state(&json!({"state": {"status": "Exited", "running": false}})),
+        "exited"
+    );
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Paused": true, "Status": "paused"}})),
+        "paused"
+    );
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Restarting": true}})),
+        "restarting"
+    );
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Dead": true, "Status": "dead"}})),
+        "dead"
+    );
+    // A stale status string must not mask the authoritative Running flag.
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Status": "created", "Running": true}})),
+        "running"
+    );
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Status": "running", "Running": false}})),
+        ""
+    );
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Status": "exited"}})),
+        "exited"
+    );
+    assert_eq!(
+        fnos::inspected_state(&json!({"State": {"Status": "weird", "Running": true}})),
+        "running"
+    );
+    assert_eq!(fnos::inspected_state(&json!({"State": {"Status": "weird"}})), "");
+    assert_eq!(fnos::inspected_state(&json!({"State": "running"})), "running");
+    assert_eq!(fnos::inspected_state(&json!({})), "");
+}
+
+#[test]
+fn stores_and_clears_fnos_authorization_settings() {
+    let db = temp_db("fnos-store");
+    let plan = Plan::open(&db).unwrap();
+    let snapshot = plan.snapshot().unwrap();
+    assert_eq!(snapshot["fnos"]["configured"], false);
+    assert_eq!(snapshot["fnos"]["docker"], false);
+    let connection = fnos::FnosConnection {
+        url: "https://192.168.1.10:5667".to_string(),
+        tls_insecure: true,
+        app_center: true,
+        docker: true,
+    };
+    plan.save_fnos_connection(Some(&connection)).unwrap();
+    let saved = plan.fnos_connection().unwrap().unwrap();
+    assert_eq!(saved, connection);
+    let snapshot = plan.snapshot().unwrap();
+    assert_eq!(snapshot["fnos"]["configured"], true);
+    assert_eq!(snapshot["fnos"]["url"], "https://192.168.1.10:5667");
+    assert_eq!(snapshot["fnos"]["tls_insecure"], true);
+    assert_eq!(snapshot["fnos"]["app_center"], true);
+    assert_eq!(snapshot["fnos"]["docker"], true);
+    // Re-opening the database keeps the authorization target.
+    drop(plan);
+    let plan = Plan::open(&db).unwrap();
+    assert_eq!(plan.fnos_connection().unwrap().unwrap().url, "https://192.168.1.10:5667");
+    plan.save_fnos_connection(None).unwrap();
+    assert!(plan.fnos_connection().unwrap().is_none());
+    assert_eq!(plan.snapshot().unwrap()["fnos"]["configured"], false);
 }

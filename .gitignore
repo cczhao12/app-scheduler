@@ -6,6 +6,8 @@ Cargo.lock.bak
 /dist/
 *.fpk
 fn-app-scheduler/app/bin/scheduler-server
+# Staged by scripts/prepare-fnos-cli.py during the FPK build
+fn-app-scheduler/app/vendor/
 
 # Local runtime data
 *.sqlite3

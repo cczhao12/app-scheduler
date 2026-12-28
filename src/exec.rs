@@ -1,3 +1,4 @@
+use crate::fnos::{self, FnosConnection};
 use crate::model::{is_valid_id, PROTECTED_APPS};
 use crate::store::Plan;
 use chrono::Local;
@@ -15,7 +16,9 @@ use tokio::task::JoinSet;
 
 const CLI_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const APP_NOT_FOUND: &str = "找不到飞牛的 appcenter-cli";
-const APP_PERMISSION: &str = "应用中心拒绝访问，请检查飞牛应用权限";
+const APP_PERMISSION: &str = "应用中心拒绝访问，请在「设置 → 飞牛授权」中授权「应用中心」";
+const DOCKER_PERMISSION_HINT: &str =
+    "如应用账号没有 Docker 权限，请在「设置 → 飞牛授权」中授权本机飞牛 Docker 后重试";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TargetItem {
@@ -178,12 +181,21 @@ fn permission_denied(message: &str) -> bool {
         || message.contains("找不到飞牛")
 }
 
-async fn execute_app(action: &str, target: &str) -> Result<String, String> {
+async fn execute_app(
+    action: &str,
+    target: &str,
+    fnos: Option<&FnosConnection>,
+) -> Result<String, String> {
+    // With an authorized app-center scope, go through the administrator-approved
+    // fnOS session; otherwise keep using the local appcenter-cli.
+    if let Some(connection) = fnos.filter(|connection| connection.app_center) {
+        return fnos::execute_app(connection, action, target).await;
+    }
     let status = app_status(target).await;
     if !status.ok {
         let mut message = clean_output(&status.message);
         if permission_denied(&status.message) {
-            message.push_str("\n请在飞牛应用权限中授予「应用中心」访问权限，然后重试");
+            message.push_str("\n请在「设置 → 飞牛授权」中授权「应用中心」，然后重试");
         }
         return Err(message);
     }
@@ -209,7 +221,7 @@ async fn execute_app(action: &str, target: &str) -> Result<String, String> {
         Ok(message)
     } else if permission_denied(&result.message) {
         Err(format!(
-            "{message}\n请在飞牛应用权限中授予「应用中心」访问权限，然后重试"
+            "{message}\n请在「设置 → 飞牛授权」中授权「应用中心」，然后重试"
         ))
     } else {
         Err(message)
@@ -226,7 +238,25 @@ async fn docker(args: &[&str], timeout: Duration) -> CommandResult {
     .await
 }
 
-async fn execute_container(action: &str, target: &str) -> Result<String, String> {
+fn with_docker_hint(message: String) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permission denied") || message.contains("无权") {
+        format!("{message}\n{DOCKER_PERMISSION_HINT}")
+    } else {
+        message
+    }
+}
+
+async fn execute_container(
+    action: &str,
+    target: &str,
+    fnos: Option<&FnosConnection>,
+) -> Result<String, String> {
+    // With an authorized Docker scope, container actions run through the
+    // administrator-approved fnOS session; otherwise fall back to the local CLI.
+    if let Some(connection) = fnos.filter(|connection| connection.docker) {
+        return fnos::execute_container(connection, action, target).await;
+    }
     if action == "pull" {
         let image = docker(
             &["inspect", "--format", "{{.Config.Image}}", target],
@@ -234,10 +264,10 @@ async fn execute_container(action: &str, target: &str) -> Result<String, String>
         )
         .await;
         if !image.ok {
-            return Err(format!(
+            return Err(with_docker_hint(format!(
                 "无法读取容器镜像：{}",
                 clean_output(&image.message)
-            ));
+            )));
         }
         let image_name = image.message.trim().trim_matches('"');
         if image_name.is_empty() || image_name.starts_with("{{") {
@@ -252,7 +282,7 @@ async fn execute_container(action: &str, target: &str) -> Result<String, String>
                 Ok(message)
             }
         } else {
-            Err(message)
+            Err(with_docker_hint(message))
         };
     }
     let status = docker(
@@ -261,10 +291,10 @@ async fn execute_container(action: &str, target: &str) -> Result<String, String>
     )
     .await;
     if !status.ok {
-        return Err(format!(
+        return Err(with_docker_hint(format!(
             "无法读取容器状态：{}",
             clean_output(&status.message)
-        ));
+        )));
     }
     let state = status.message.trim().trim_matches('"').to_ascii_lowercase();
     if action == "start" {
@@ -283,7 +313,7 @@ async fn execute_container(action: &str, target: &str) -> Result<String, String>
                 Ok(message)
             }
         } else {
-            Err(message)
+            Err(with_docker_hint(message))
         };
     }
     if state == "running" {
@@ -296,7 +326,7 @@ async fn execute_container(action: &str, target: &str) -> Result<String, String>
                 Ok(message)
             }
         } else {
-            Err(message)
+            Err(with_docker_hint(message))
         };
     }
     if matches!(state.as_str(), "exited" | "created" | "dead") {
@@ -305,7 +335,12 @@ async fn execute_container(action: &str, target: &str) -> Result<String, String>
     Err(format!("容器状态为 {state}，未提交停止操作"))
 }
 
-pub async fn execute_step(kind: &str, action: &str, target: &str) -> Result<String, String> {
+pub async fn execute_step(
+    kind: &str,
+    action: &str,
+    target: &str,
+    fnos: Option<&FnosConnection>,
+) -> Result<String, String> {
     if !is_valid_id(target) {
         return Err("目标标识无效".to_string());
     }
@@ -317,13 +352,13 @@ pub async fn execute_step(kind: &str, action: &str, target: &str) -> Result<Stri
             if !matches!(action, "start" | "stop") {
                 return Err("无效的应用操作".to_string());
             }
-            execute_app(action, target).await
+            execute_app(action, target, fnos).await
         }
         "container" => {
             if !matches!(action, "start" | "stop" | "pull") {
                 return Err("无效的容器操作".to_string());
             }
-            execute_container(action, target).await
+            execute_container(action, target, fnos).await
         }
         _ => Err("目标类型已不再受支持，请编辑任务".to_string()),
     }
@@ -485,7 +520,25 @@ pub fn list_apps() -> Result<Vec<TargetItem>, String> {
     Ok(apps)
 }
 
-pub async fn app_states(ids: &[String]) -> Result<Vec<TargetItem>, String> {
+fn from_fnos(items: Vec<fnos::FnosTarget>) -> Vec<TargetItem> {
+    items
+        .into_iter()
+        .map(|item| TargetItem {
+            id: item.id,
+            label: item.label,
+            state: item.state,
+            image: item.image,
+        })
+        .collect()
+}
+
+pub async fn app_states(
+    ids: &[String],
+    fnos_connection: Option<&FnosConnection>,
+) -> Result<Vec<TargetItem>, String> {
+    if let Some(connection) = fnos_connection.filter(|connection| connection.app_center) {
+        return fnos::app_states(connection, ids).await.map(from_fnos);
+    }
     let mut set = JoinSet::new();
     for id in ids {
         let id = id.clone();
@@ -526,17 +579,22 @@ pub async fn app_states(ids: &[String]) -> Result<Vec<TargetItem>, String> {
     Ok(items)
 }
 
-pub async fn list_containers() -> Result<Vec<TargetItem>, String> {
+pub async fn list_containers(
+    fnos_connection: Option<&FnosConnection>,
+) -> Result<Vec<TargetItem>, String> {
+    if let Some(connection) = fnos_connection.filter(|connection| connection.docker) {
+        return fnos::list_containers(connection).await.map(from_fnos);
+    }
     let result = docker(
         &["ps", "-a", "--no-trunc", "--format", "{{json .}}"],
         Duration::from_secs(30),
     )
     .await;
     if !result.ok {
-        return Err(format!(
+        return Err(with_docker_hint(format!(
             "无法读取 Docker 容器列表：{}",
             clean_output(&result.message)
-        ));
+        )));
     }
     let mut items = Vec::new();
     for line in result.message.lines() {
@@ -577,7 +635,15 @@ pub async fn list_containers() -> Result<Vec<TargetItem>, String> {
     Ok(items)
 }
 
-pub async fn container_states(ids: &[String]) -> Result<Vec<TargetItem>, String> {
+pub async fn container_states(
+    ids: &[String],
+    fnos_connection: Option<&FnosConnection>,
+) -> Result<Vec<TargetItem>, String> {
+    if let Some(connection) = fnos_connection.filter(|connection| connection.docker) {
+        return fnos::container_states(connection, ids)
+            .await
+            .map(from_fnos);
+    }
     let mut set = JoinSet::new();
     for id in ids {
         let id = id.clone();
