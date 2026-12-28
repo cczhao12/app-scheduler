@@ -18,7 +18,7 @@ use crate::model::is_valid_id;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -198,27 +198,43 @@ fn image_regex() -> &'static Regex {
 
 // ---------- Address and value helpers ----------
 
-fn is_local_ip(ip: &IpAddr) -> bool {
+fn ip_problem(ip: &IpAddr) -> Option<&'static str> {
     match ip {
         IpAddr::V4(value) => {
-            !(value.is_loopback()
-                || value.is_unspecified()
-                || value.is_multicast()
-                || value.is_link_local())
+            if value.is_loopback() {
+                Some("请填写 NAS 的局域网 IP 地址，不要使用本机回环地址（127.0.0.1）")
+            } else if value.is_unspecified() {
+                Some("请填写 NAS 的局域网 IP 地址，不要使用 0.0.0.0")
+            } else if value.is_link_local() {
+                Some("不要使用链路本地地址（169.254.x.x），请填写 NAS 的局域网 IP 地址")
+            } else if value.is_multicast() {
+                Some("不要使用组播地址，请填写 NAS 的局域网 IP 地址")
+            } else {
+                None
+            }
         }
         IpAddr::V6(value) => {
             let first = value.segments()[0];
-            !(value.is_loopback()
-                || value.is_unspecified()
-                || value.is_multicast()
-                || (first & 0xffc0) == 0xfe80)
+            if value.is_loopback() {
+                Some("请填写 NAS 的局域网 IP 地址，不要使用本机回环地址（::1）")
+            } else if value.is_unspecified() {
+                Some("请填写 NAS 的局域网 IP 地址，不要使用 ::")
+            } else if (first & 0xffc0) == 0xfe80 {
+                Some("不要使用链路本地地址（fe80::），请填写 NAS 的局域网 IP 地址")
+            } else if value.is_multicast() {
+                Some("不要使用组播地址，请填写 NAS 的局域网 IP 地址")
+            } else {
+                None
+            }
         }
     }
 }
 
-/// Validates the NAS-local HTTPS address used for authorization. Only an address
-/// assigned to this machine (verified by binding a UDP socket, which sends no
-/// traffic) is accepted, so the scheduler never authorizes against a remote host.
+/// Validates the NAS HTTPS address used for authorization. The NAS admin UI runs
+/// on a random HTTPS port (for example `https://192.168.6.4:36354`), so any port
+/// is accepted. Hostnames, loopback, link-local and multicast addresses are
+/// rejected with a specific reason: fnOS apps may run in a sandbox where the
+/// NAS LAN address is not bound locally, so no socket probe is attempted.
 pub fn local_address(raw: &str) -> Result<LocalAddress, String> {
     let raw = raw.trim();
     if raw.is_empty()
@@ -228,14 +244,16 @@ pub fn local_address(raw: &str) -> Result<LocalAddress, String> {
         return Err(INVALID_ADDRESS.to_string());
     }
     let parsed = url::Url::parse(raw).map_err(|_| INVALID_ADDRESS.to_string())?;
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
+    if parsed.scheme() != "https" {
+        return Err("请使用 HTTPS 地址，例如 https://192.168.1.10:5667".to_string());
+    }
+    if !parsed.username().is_empty()
         || parsed.password().is_some()
         || !matches!(parsed.path(), "" | "/")
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return Err(INVALID_ADDRESS.to_string());
+        return Err("只需填写地址和端口，不要包含路径或参数，例如 https://192.168.1.10:5667".to_string());
     }
     let host_text = parsed
         .host_str()
@@ -243,14 +261,16 @@ pub fn local_address(raw: &str) -> Result<LocalAddress, String> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let ip: IpAddr = host_text
-        .parse()
-        .map_err(|_| INVALID_ADDRESS.to_string())?;
-    if !is_local_ip(&ip) {
-        return Err(INVALID_ADDRESS.to_string());
+    let ip: IpAddr = host_text.parse().map_err(|_| {
+        "请填写 NAS 的局域网 IP 地址（如 192.168.1.10），不要使用域名或 localhost".to_string()
+    })?;
+    if let Some(problem) = ip_problem(&ip) {
+        return Err(problem.to_string());
     }
     let port = parsed.port().unwrap_or(443);
-    UdpSocket::bind(SocketAddr::new(ip, 0)).map_err(|_| INVALID_ADDRESS.to_string())?;
+    if port == 0 {
+        return Err("端口无效，请填写飞牛管理界面的 HTTPS 端口（如 5667）".to_string());
+    }
     let url = if ip.is_ipv6() {
         format!("https://[{host_text}]:{port}")
     } else {

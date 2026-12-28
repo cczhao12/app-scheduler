@@ -8,7 +8,7 @@
 
 ## 全新安装
 
-1. 获取 `fn-app-scheduler-0.3.0.fpk`。可从源码执行 `bash scripts/build-fpk.sh`，或在 GitHub Actions 中下载 workflow artifact；本项目不发布 Release。
+1. 获取 `fn-app-scheduler-0.3.1.fpk`。可从源码执行 `bash scripts/build-fpk.sh`，或在 GitHub Actions 中下载 workflow artifact；本项目不发布 Release。
 2. 打开飞牛 **应用中心 → 手动安装**，选择 `.fpk` 文件。
 3. 安装完成后从飞牛桌面打开 **定时启停**。
 4. 打开 **设置 → 飞牛授权**，填写这台 NAS 的本机 HTTPS 地址（如 `https://192.168.1.10:5667`），按页面提示用飞牛管理员账号完成一次性授权码授权。
@@ -17,15 +17,15 @@
 可以把 `.fpk` 与同名的 `.fpk.sha256` 放在同一目录后校验：
 
 ```bash
-sha256sum -c fn-app-scheduler-0.3.0.fpk.sha256
+sha256sum -c fn-app-scheduler-0.3.1.fpk.sha256
 ```
 
 ## 从旧版本升级
 
-本应用保留应用 ID `fn-app-scheduler`、数据库文件名与包用户名，可直接覆盖安装 `0.3.0`（支持从 `0.2.0` 与上游 `0.1.8` 升级）：
+本应用保留应用 ID `fn-app-scheduler`、数据库文件名与包用户名，可直接覆盖安装 `0.3.1`（支持从 `0.2.0` 与上游 `0.1.8` 升级）：
 
 1. 建议先在飞牛中停止旧版应用，并按需备份 `$TRIM_PKGVAR/plan.sqlite3`（应用数据目录下）。
-2. 在应用中心手动安装 `0.3.0`。
+2. 在应用中心手动安装 `0.3.1`。
 3. 首次启动会自动迁移数据库并清理不再使用的旧模块数据：
    - 保留计划、执行记录、下次执行时间、暂停/跳过状态与 Bark 配置；
    - 删除旧版 Webhook 配置、爱快连接配置与上游格式的 Docker 授权记录；

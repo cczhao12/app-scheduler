@@ -1,8 +1,8 @@
 appname=fn-app-scheduler
-version=0.3.0
+version=0.3.1
 display_name=定时启停
 desc=为飞牛应用和 Docker 容器安排定时启停；支持飞牛授权、手机端优化界面、执行预览、失败 Bark 通知与数据迁移。
-changelog=新增「设置 → 飞牛授权」：通过随包的官方 fnos-cli 完成一次性授权码授权，授权后经飞牛应用中心与 Docker 接口启停飞牛应用和容器，令牌仅保存在本机私有目录并自动续期；未授权时仍使用本机 appcenter-cli / docker CLI。任务卡片默认折叠，右侧新增展开/收起按钮；修复自动刷新时任务列表滚动偶发闪动（改为就地更新 DOM）。
+changelog=修复飞牛授权地址校验：去掉在应用沙箱中会误判的本机套接字探测，任意端口的 NAS 局域网 HTTPS 地址（如 https://192.168.6.4:36354）均可通过，并按原因给出具体提示（非 HTTPS、域名、回环地址、链路本地地址、含路径等）。
 source=thirdparty
 platform=x86
 maintainer=cczhao12

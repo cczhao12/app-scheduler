@@ -12,8 +12,8 @@ FNPACK_BIN=/path/to/fnpack bash scripts/build-fpk.sh
 
 产物：
 
-- `dist/fn-app-scheduler-0.3.0.fpk`
-- `dist/fn-app-scheduler-0.3.0.fpk.sha256`
+- `dist/fn-app-scheduler-0.3.1.fpk`
+- `dist/fn-app-scheduler-0.3.1.fpk.sha256`
 - `dist/fpk-audit.json`
 
 `fnpack 1.2.3` 的 Linux amd64 二进制来源与校验值：
@@ -32,7 +32,7 @@ FNPACK_BIN=/path/to/fnpack bash scripts/build-fpk.sh
 ## GitHub Actions
 
 - `.github/workflows/ci.yml`：PR / push 时运行单元测试、静态检查与前端基础校验。
-- `.github/workflows/fpk.yml`：`workflow_dispatch` 或 `main` 分支 push 时先执行 `scripts/prepare-fnos-cli.py` 准备 `fnos-cli`，再构建 x86 FPK，执行 `verify-fpk.py`，并上传 `fn-app-scheduler-0.3.0-x86` artifact（保留 14 天）。
+- `.github/workflows/fpk.yml`：`workflow_dispatch` 或 `main` 分支 push 时先执行 `scripts/prepare-fnos-cli.py` 准备 `fnos-cli`，再构建 x86 FPK，执行 `verify-fpk.py`，并上传 `fn-app-scheduler-0.3.1-x86` artifact（保留 14 天）。
 - 工作流权限仅 `contents: read`，不创建 Release、不推送 tag、不上传 npm/crates/Docker 镜像。
 
 ## 发布前核对

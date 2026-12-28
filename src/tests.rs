@@ -515,26 +515,50 @@ fn migrates_upstream_database_and_removes_legacy_secrets() {
 }
 
 #[test]
-fn rejects_non_local_or_non_https_fnos_authorization_addresses() {
+fn validates_fnos_authorization_addresses() {
+    // Ordinary LAN addresses are accepted with any port, including the random
+    // HTTPS port of the NAS admin UI.
+    for (raw, host, port, url) in [
+        ("https://192.168.6.4:36354", "192.168.6.4", 36354, "https://192.168.6.4:36354"),
+        ("  https://192.168.6.4:36354  ", "192.168.6.4", 36354, "https://192.168.6.4:36354"),
+        ("https://192.168.1.10", "192.168.1.10", 443, "https://192.168.1.10:443"),
+        ("https://192.168.1.10:5667/", "192.168.1.10", 5667, "https://192.168.1.10:5667"),
+        ("https://[fd00::1]:5667", "fd00::1", 5667, "https://[fd00::1]:5667"),
+        ("https://192.168.6.4:36354\n", "192.168.6.4", 36354, "https://192.168.6.4:36354"),
+    ] {
+        let parsed = fnos::local_address(raw).unwrap_or_else(|error| panic!("{raw:?} rejected: {error}"));
+        assert_eq!(parsed.host, host, "{raw:?}");
+        assert_eq!(parsed.port, port, "{raw:?}");
+        assert_eq!(parsed.url, url, "{raw:?}");
+    }
+
     for invalid in [
         "",
-        "http://192.168.1.10:5667",
-        "https://127.0.0.1:5667",
-        "https://[::1]:5667",
-        "https://0.0.0.0:5667",
-        "https://169.254.169.254:5667",
-        "https://224.0.0.1:5667",
-        "https://example.com:5667",
-        "https://user:pass@192.168.1.10:5667",
-        "https://192.168.1.10:5667/path",
-        "https://192.168.1.10:5667/?next=1",
-        "https://192.168.1.10:5667/#frag",
-        "https://192.168.1.10:5667\n",
+        "   ",
+        "192.168.1.10:5667",
+        "https://",
     ] {
         assert!(fnos::local_address(invalid).is_err(), "accepted {invalid:?}");
     }
-    let error = fnos::local_address("http://192.168.1.10:5667").unwrap_err();
-    assert!(error.contains("HTTPS"));
+    let cases = [
+        ("http://192.168.1.10:5667", "HTTPS"),
+        ("https://127.0.0.1:5667", "回环"),
+        ("https://[::1]:5667", "回环"),
+        ("https://0.0.0.0:5667", "0.0.0.0"),
+        ("https://169.254.169.254:5667", "链路本地"),
+        ("https://[fe80::1]:5667", "链路本地"),
+        ("https://224.0.0.1:5667", "组播"),
+        ("https://example.com:5667", "IP"),
+        ("https://user:pass@192.168.1.10:5667", "地址和端口"),
+        ("https://192.168.1.10:5667/path", "地址和端口"),
+        ("https://192.168.1.10:5667/?next=1", "地址和端口"),
+        ("https://192.168.1.10:5667/#frag", "地址和端口"),
+        ("https://192.168.1.10:0", "端口"),
+    ];
+    for (raw, hint) in cases {
+        let error = fnos::local_address(raw).unwrap_err();
+        assert!(error.contains(hint), "{raw:?} -> {error}");
+    }
 }
 
 #[test]

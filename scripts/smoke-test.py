@@ -274,7 +274,9 @@ def main() -> int:
         status, body = server.post_status("/api/fnos/begin", {"url": "http://127.0.0.1:5667", "tls_insecure": False})
         assert status == 400 and "HTTPS" in body["error"], body
         status, body = server.post_status("/api/fnos/begin", {"url": "https://127.0.0.1:5667", "tls_insecure": False})
-        assert status == 400 and "HTTPS" in body["error"], body
+        assert status == 400 and "回环" in body["error"], body
+        status, body = server.post_status("/api/fnos/begin", {"url": "https://example.com:5667", "tls_insecure": False})
+        assert status == 400 and "IP" in body["error"], body
         status, body = server.post_status("/api/fnos/check", {})
         assert status == 400 and "请先完成飞牛授权" in body["error"], body
         status, body = server.post_status("/api/fnos/confirm", {"code": "abc"})

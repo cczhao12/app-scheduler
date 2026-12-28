@@ -473,6 +473,11 @@
       }
       state.fnosBusy = "";
       render();
+      if (action === "begin") {
+        // Move straight to the code field so the admin can paste it right away.
+        const codeInput = document.getElementById("fnos-code");
+        if (codeInput) { try { codeInput.focus({ preventScroll: true }); } catch (error) { /* ignore */ } }
+      }
     } catch (error) {
       state.fnosBusy = "";
       state.fnosError = error.message || "飞牛授权操作失败";
@@ -914,6 +919,18 @@
     }
   }
 
+  function handleMainKeydown(event) {
+    if (event.key !== "Enter") return;
+    const el = event.target;
+    if (el.id === "fnos-url") {
+      event.preventDefault();
+      handleFnos("begin");
+    } else if (el.id === "fnos-code") {
+      event.preventDefault();
+      handleFnos("confirm");
+    }
+  }
+
   function handleMainChange(event) {
     const el = event.target;
     if (el.id === "import-file") {
@@ -937,6 +954,7 @@
     main.addEventListener("click", handleMainClick);
     main.addEventListener("input", handleMainInput);
     main.addEventListener("change", handleMainChange);
+    main.addEventListener("keydown", handleMainKeydown);
     document.addEventListener("click", function (event) {
       const nav = event.target.closest("[data-nav]");
       if (nav && !main.contains(nav)) { navigate(nav.dataset.nav); return; }

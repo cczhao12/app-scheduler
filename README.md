@@ -3,7 +3,7 @@
 为飞牛 NAS 应用和 Docker 容器安排启停时间的轻量调度器。后端使用 Rust 重写为单个静态二进制，不再依赖 Python 运行时；界面针对手机端重新设计，同时保留桌面端的完整操作效率。
 
 - 应用 ID：`fn-app-scheduler`（与上游保持一致，便于原地升级和数据迁移）
-- 版本：`0.3.0`
+- 版本：`0.3.1`
 - 平台：`x86`（x86_64，静态链接）
 
 <p align="center">
@@ -53,14 +53,14 @@
 
 要求：x86_64 飞牛 fnOS（建议 fnOS 1.1.3100 或更新版本），并使用飞牛管理员账号。
 
-1. 获取构建产物 `fn-app-scheduler-0.3.0.fpk`（本地构建或 GitHub Actions 的 workflow artifact，本项目不发布 Release 或软件包）。
+1. 获取构建产物 `fn-app-scheduler-0.3.1.fpk`（本地构建或 GitHub Actions 的 workflow artifact，本项目不发布 Release 或软件包）。
 2. 打开飞牛 **应用中心 → 手动安装**，选择该 `.fpk` 文件。
 3. 安装完成后从飞牛桌面打开 **定时启停**。
 4. 打开 **设置 → 飞牛授权**，填写这台 NAS 的本机 HTTPS 地址（例如 `https://192.168.1.10:5667`），获取授权链接，用飞牛管理员账号打开链接并确认授权，再把页面显示的一次性授权码填回应用完成授权（详见[使用指南](docs/USAGE.md#飞牛授权)）。
 
 ### 从旧版本升级
 
-为避免破坏已有数据，本项目保留应用 ID `fn-app-scheduler`、包用户 `fnappscheduler` 与数据库文件名 `plan.sqlite3`。在已安装 `0.1.8`（上游）或 `0.2.0` 的 NAS 上手动安装 `0.3.0` 即可原地升级：
+为避免破坏已有数据，本项目保留应用 ID `fn-app-scheduler`、包用户 `fnappscheduler` 与数据库文件名 `plan.sqlite3`。在已安装 `0.1.8`（上游）或 `0.2.0` 的 NAS 上手动安装 `0.3.1` 即可原地升级：
 
 - 首次启动时自动迁移数据库：计划、执行记录、下次执行时间、暂停/跳过状态、Bark 配置等会保留。
 - 旧版 Webhook 配置表、爱快连接表与上游格式的 Docker 授权记录会被删除；`0.2.0` 不再需要的旧授权不会恢复。
@@ -107,8 +107,8 @@ python3 scripts/smoke-test.py
 
 | 文件 | 说明 |
 | --- | --- |
-| `fn-app-scheduler-0.3.0.fpk` | x86_64 飞牛安装包（唯一的平台产物） |
-| `fn-app-scheduler-0.3.0.fpk.sha256` | 安装包 SHA-256 校验文件 |
+| `fn-app-scheduler-0.3.1.fpk` | x86_64 飞牛安装包（唯一的平台产物） |
+| `fn-app-scheduler-0.3.1.fpk.sha256` | 安装包 SHA-256 校验文件 |
 | `fpk-audit.json` | 外层/内层归档、checksum、ELF 架构、`fnos-cli` 校验与静态链接审计结果 |
 
 说明：
@@ -157,7 +157,7 @@ cargo run -- --listen 127.0.0.1:8787 --db /tmp/fn-app-scheduler-dev.sqlite3
 
 - 数据库：`$TRIM_PKGVAR/plan.sqlite3`（WAL 模式，权限 `0600`）。空闲扫描只在内存中读取计划，不执行外部命令。
 - 飞牛授权：目标地址保存在数据库 `scheduler_state.fnos_connection`；访问/刷新令牌只由 `fnos-cli` 写入 `$TRIM_PKGVAR/fnos-cli/profiles/scheduler.json`（目录权限 `0700`），不经过数据库、不通过接口回显、不写入日志。
-- 授权地址必须是这台 NAS 自身的 HTTPS 地址（IP 字面量，拒绝回环/链路本地/组播/公网地址，并通过绑定本地 UDP 套接字确认地址属于本机）；授权链接必须与申请时的主机和端口一致。
+- 授权地址必须是 NAS 的局域网 HTTPS 地址（IP 字面量，任意端口；拒绝域名、回环、链路本地、组播与未指定地址，校验失败时按原因给出具体提示）；授权链接必须与申请时的主机和端口一致。
 - 授权失败时只返回固定错误文案，不回显 `fnos-cli` 的原始输出（其中可能包含一次性授权信息）。
 - Bark 设备 Key 不会通过接口回显；更换 Bark 服务器时必须重新填写 Key，避免把已保存的 Key 发送到新地址。
 - 网关模式要求 `X-Trim-Isadmin: true` 与唯一的 `X-Trim-Userid`；仅在 Unix Socket 上接受 root 或飞牛网关 cgroup 的连接。
