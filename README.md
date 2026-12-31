@@ -3,7 +3,7 @@
 为飞牛 NAS 应用和 Docker 容器安排启停时间的轻量调度器。后端使用 Rust 重写为单个静态二进制，不再依赖 Python 运行时；界面针对手机端重新设计，同时保留桌面端的完整操作效率。
 
 - 应用 ID：`fn-app-scheduler`（与上游保持一致，便于原地升级和数据迁移）
-- 版本：`0.3.1`
+- 版本：`0.3.2`
 - 平台：`x86`（x86_64，静态链接）
 
 <p align="center">
@@ -53,14 +53,14 @@
 
 要求：x86_64 飞牛 fnOS（建议 fnOS 1.1.3100 或更新版本），并使用飞牛管理员账号。
 
-1. 获取构建产物 `fn-app-scheduler-0.3.1.fpk`（本地构建或 GitHub Actions 的 workflow artifact，本项目不发布 Release 或软件包）。
+1. 获取构建产物 `fn-app-scheduler-0.3.2.fpk`（本地构建或 GitHub Actions 的 workflow artifact，本项目不发布 Release 或软件包）。
 2. 打开飞牛 **应用中心 → 手动安装**，选择该 `.fpk` 文件。
 3. 安装完成后从飞牛桌面打开 **定时启停**。
 4. 打开 **设置 → 飞牛授权**，填写这台 NAS 的本机 HTTPS 地址（例如 `https://192.168.1.10:5667`），获取授权链接，用飞牛管理员账号打开链接并确认授权，再把页面显示的一次性授权码填回应用完成授权（详见[使用指南](docs/USAGE.md#飞牛授权)）。
 
 ### 从旧版本升级
 
-为避免破坏已有数据，本项目保留应用 ID `fn-app-scheduler`、包用户 `fnappscheduler` 与数据库文件名 `plan.sqlite3`。在已安装 `0.1.8`（上游）或 `0.2.0` 的 NAS 上手动安装 `0.3.1` 即可原地升级：
+为避免破坏已有数据，本项目保留应用 ID `fn-app-scheduler`、包用户 `fnappscheduler` 与数据库文件名 `plan.sqlite3`。在已安装 `0.1.8`（上游）或 `0.2.0` 的 NAS 上手动安装 `0.3.2` 即可原地升级：
 
 - 首次启动时自动迁移数据库：计划、执行记录、下次执行时间、暂停/跳过状态、Bark 配置等会保留。
 - 旧版 Webhook 配置表、爱快连接表与上游格式的 Docker 授权记录会被删除；`0.2.0` 不再需要的旧授权不会恢复。
@@ -90,7 +90,7 @@
 ```bash
 rustup target add x86_64-unknown-linux-musl
 
-# 单元测试（15 项：校验、调度、预览、冲突、存储、迁移、Bark 配置、飞牛授权设置与 fnos-cli 响应解析等）
+# 单元测试（覆盖校验、调度、预览、冲突、存储、迁移、Bark 配置、飞牛授权与依赖兜底模拟启停等）
 cargo test --locked --target x86_64-unknown-linux-musl
 
 # 单独准备 fnos-cli（可选；build-fpk.sh 在缺失时会自动调用）
@@ -107,8 +107,8 @@ python3 scripts/smoke-test.py
 
 | 文件 | 说明 |
 | --- | --- |
-| `fn-app-scheduler-0.3.1.fpk` | x86_64 飞牛安装包（唯一的平台产物） |
-| `fn-app-scheduler-0.3.1.fpk.sha256` | 安装包 SHA-256 校验文件 |
+| `fn-app-scheduler-0.3.2.fpk` | x86_64 飞牛安装包（唯一的平台产物） |
+| `fn-app-scheduler-0.3.2.fpk.sha256` | 安装包 SHA-256 校验文件 |
 | `fpk-audit.json` | 外层/内层归档、checksum、ELF 架构、`fnos-cli` 校验与静态链接审计结果 |
 
 说明：
@@ -168,7 +168,7 @@ cargo run -- --listen 127.0.0.1:8787 --db /tmp/fn-app-scheduler-dev.sqlite3
 
 - **飞牛应用与 Docker 控制**：已授权对应作用域时通过 `fnos-cli` 调用飞牛应用中心 / Docker 的授权接口；未授权时回退到本机 `appcenter-cli` / `docker` CLI。若两种方式都提示权限不足，执行记录会指向「设置 → 飞牛授权」。
 - **`fnos-cli` 来源**：随 FPK 分发官方 `fnos-cli 0.7.0`（linux-x64，MIT License，版权归 Guangzhou TR Intelligent Manufacturing Technology Co., Ltd.），许可证与第三方声明随包放在 `vendor/fnos-cli/`。首次构建需要联网获取该文件。
-- **应用启动依赖确认**：授权方式下若飞牛要求先在应用中心界面处理应用依赖，任务会失败并提示到应用中心处理；本版本不会自动绕过该确认。
+- **应用启动依赖处理**：授权方式下优先执行官方 `fnos-cli app start`。若 `fnos-cli` 的客户端依赖守卫拦截（仅因 `dependencyApps` 非空，例如 `nodejs`/`python` 等已安装且版本匹配的 `nostart` 运行库被误报），调度器会按条目语义自检 `start/check`：全部依赖已安装、顶层版本匹配且没有处于停止状态的可运行依赖时，直连应用中心原生 `start/start`（`ignoreDependencies: true`，只启动目标、不连带处理依赖）并确认进入 `running`；若依赖确实未安装、版本不符、需要安装，或某个可运行依赖正处于停止状态，仍失败并提示到应用中心处理，不自动放行。
 - **已移除的功能**：爱快端口映射、Webhook 通知、Docker 重建/更新动作、qBittorrent 专用优雅退出流程、玻璃外观自定义、关于/开发者信息页。
 - **仅构建 x86_64**：未生成 ARM 或 `all` 平台包；未在本任务中发布任何 Release 或软件包。
 - 应用与上游保持相同 app ID，不能与上游版本同时安装；升级前请按需备份数据。

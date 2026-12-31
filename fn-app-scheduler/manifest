@@ -1,8 +1,8 @@
 appname=fn-app-scheduler
-version=0.3.1
+version=0.3.2
 display_name=定时启停
 desc=为飞牛应用和 Docker 容器安排定时启停；支持飞牛授权、手机端优化界面、执行预览、失败 Bark 通知与数据迁移。
-changelog=修复飞牛授权地址校验：去掉在应用沙箱中会误判的本机套接字探测，任意端口的 NAS 局域网 HTTPS 地址（如 https://192.168.6.4:36354）均可通过，并按原因给出具体提示（非 HTTPS、域名、回环地址、链路本地地址、含路径等）。
+changelog=修复 fnos-cli 依赖守卫误拦已满足运行库依赖的应用启动（如 QwenPaw 依赖 nodejs/python 运行库且依赖项显示未运行）：先尝试官方 fnos-cli，命中依赖守卫时按语义自检依赖，全部已满足时直连应用中心原生启动接口（ignoreDependencies=true）并读回确认运行；确有未满足依赖或普通依赖处于停止状态时仍提示到应用中心处理。
 source=thirdparty
 platform=x86
 maintainer=cczhao12

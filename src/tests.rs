@@ -702,3 +702,631 @@ fn stores_and_clears_fnos_authorization_settings() {
     assert!(plan.fnos_connection().unwrap().is_none());
     assert_eq!(plan.snapshot().unwrap()["fnos"]["configured"], false);
 }
+
+#[test]
+fn fnos_start_check_dependency_predicate_semantics() {
+    let dep = |installed: bool, matches: bool, can_install: bool, info: Value| {
+        json!({
+            "appName": "nodejs_v24",
+            "isInstalled": installed,
+            "isMatch": matches,
+            "canInstall": can_install,
+            "installedAppInfo": info,
+        })
+    };
+    // Empty dependencyApps -> allow.
+    assert!(fnos::start_check_allows_direct_start(
+        &json!({"isSystemVersionMatch": true, "dependencyApps": []})
+    ));
+
+    // QwenPaw real-world shape: nostart runtime with inner installedAppInfo.isMatch=false.
+    let qwenpaw = json!({
+        "isSystemVersionMatch": true,
+        "dependencyApps": [
+            {
+                "appName": "nodejs_v24",
+                "isInstalled": true,
+                "isMatch": true,
+                "canInstall": false,
+                "installedAppInfo": {"status": "nostart", "isMatch": false, "version": "24.24.0-1"}
+            },
+            {
+                "appName": "python312",
+                "isInstalled": true,
+                "isMatch": true,
+                "canInstall": false,
+                "installedAppInfo": {"status": "nostart", "isMatch": false, "version": "3.12"}
+            }
+        ]
+    });
+    assert!(fnos::start_check_allows_direct_start(&qwenpaw));
+
+    // Already running runnable dependency is fine too.
+    assert!(fnos::start_check_allows_direct_start(&json!({
+        "dependencyApps": [dep(true, true, false, json!({"status": "running", "isMatch": false}))]
+    })));
+
+    // Inner isMatch=true must NOT rescue a false top-level isMatch.
+    assert!(!fnos::start_check_allows_direct_start(&json!({
+        "dependencyApps": [dep(true, false, false, json!({"status": "nostart", "isMatch": true}))]
+    })));
+    assert!(!fnos::start_check_allows_direct_start(&json!({
+        "dependencyApps": [dep(false, true, false, json!({"status": "nostart"}))]
+    })));
+    assert!(!fnos::start_check_allows_direct_start(&json!({
+        "dependencyApps": [dep(true, true, true, json!({"status": "nostart"}))]
+    })));
+    // Stopped runnable dependency is not started by ignoreDependencies:true -> defer to UI.
+    assert!(!fnos::start_check_allows_direct_start(&json!({
+        "dependencyApps": [dep(true, true, false, json!({"status": "stopped", "isMatch": true}))]
+    })));
+    // System version mismatch blocks even with empty dependencyApps.
+    assert!(!fnos::start_check_allows_direct_start(&json!({
+        "isSystemVersionMatch": false,
+        "dependencyApps": []
+    })));
+    // Missing or malformed dependencyApps is treated conservatively.
+    assert!(!fnos::start_check_allows_direct_start(&json!({})));
+    assert!(!fnos::start_check_allows_direct_start(
+        &json!({"dependencyApps": "none"})
+    ));
+    assert!(!fnos::start_check_allows_direct_start(&Value::Null));
+}
+
+#[cfg(unix)]
+mod fnos_app_start_flow_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    const TARGET: &str = "com.test.app";
+    const DEP_UI_REQUIRED: &str = "飞牛要求先在应用中心处理应用依赖，请在应用中心检查依赖并启动";
+    const DIRECT_STARTED: &str = "依赖检查通过，已直接启动并确认运行中";
+    const NORMAL_STARTED: &str = "飞牛应用中心已完成启动请求";
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvGuard {
+        old_dir: Option<String>,
+        old_bin: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(dir: &Path, bin: &Path) -> Self {
+            let old_dir = std::env::var("SCHEDULER_FNOS_DIR").ok();
+            let old_bin = std::env::var("SCHEDULER_FNOS_CLI_BIN").ok();
+            std::env::set_var("SCHEDULER_FNOS_DIR", dir);
+            std::env::set_var("SCHEDULER_FNOS_CLI_BIN", bin);
+            Self { old_dir, old_bin }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old_dir {
+                Some(value) => std::env::set_var("SCHEDULER_FNOS_DIR", value),
+                None => std::env::remove_var("SCHEDULER_FNOS_DIR"),
+            }
+            match &self.old_bin {
+                Some(value) => std::env::set_var("SCHEDULER_FNOS_CLI_BIN", value),
+                None => std::env::remove_var("SCHEDULER_FNOS_CLI_BIN"),
+            }
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        path: String,
+        authorization: String,
+        access_code: String,
+        access_source: String,
+        body: Value,
+    }
+
+    #[derive(Clone)]
+    struct MockBehavior {
+        check_queue: VecDeque<(u16, Value)>,
+        start_status: u16,
+        start_body: Value,
+        require_bearer: Option<String>,
+    }
+
+    impl Default for MockBehavior {
+        fn default() -> Self {
+            Self {
+                check_queue: VecDeque::new(),
+                start_status: 200,
+                start_body: json!({"code": 0, "data": {}}),
+                require_bearer: None,
+            }
+        }
+    }
+
+    struct RecordedServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        behavior: Arc<Mutex<MockBehavior>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl RecordedServer {
+        fn start(status_file: PathBuf) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
+            let behavior = Arc::new(Mutex::new(MockBehavior::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests_thread = Arc::clone(&requests);
+            let behavior_thread = Arc::clone(&behavior);
+            let stop_thread = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                            handle_connection(
+                                &mut stream,
+                                &requests_thread,
+                                &behavior_thread,
+                                &status_file,
+                            );
+                        }
+                        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url,
+                requests,
+                behavior,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for RecordedServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn handle_connection(
+        stream: &mut TcpStream,
+        requests: &Arc<Mutex<Vec<RecordedRequest>>>,
+        behavior: &Arc<Mutex<MockBehavior>>,
+        status_file: &Path,
+    ) {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() > 64 * 1024 {
+                        return;
+                    }
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let headers_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let mut lines = headers_text.lines();
+        let request_line = lines.next().unwrap_or("");
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        let mut content_length = 0usize;
+        let mut authorization = String::new();
+        let mut access_code = String::new();
+        let mut access_source = String::new();
+        for line in lines {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.parse().unwrap_or(0),
+                "authorization" => authorization = value.to_string(),
+                "x-access-code" => access_code = value.to_string(),
+                "x-access-source" => access_source = value.to_string(),
+                _ => {}
+            }
+        }
+        while raw.len() < header_end + content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let body_bytes = &raw[header_end..(header_end + content_length).min(raw.len())];
+        let body_value = serde_json::from_slice::<Value>(body_bytes).unwrap_or(Value::Null);
+        requests.lock().unwrap().push(RecordedRequest {
+            path: path.clone(),
+            authorization: authorization.clone(),
+            access_code,
+            access_source,
+            body: body_value,
+        });
+
+        let (status, response_value) = {
+            let mut beh = behavior.lock().unwrap();
+            if let Some(expected) = beh.require_bearer.as_deref() {
+                if authorization != format!("Bearer {expected}") {
+                    (401u16, json!({"code": 401, "message": "unauthorized"}))
+                } else if path.ends_with("/start/check") {
+                    pop_check_response(&mut beh)
+                } else if path.ends_with("/start/start") {
+                    (beh.start_status, beh.start_body.clone())
+                } else {
+                    (404u16, json!({"code": 404}))
+                }
+            } else if path.ends_with("/start/check") {
+                pop_check_response(&mut beh)
+            } else if path.ends_with("/start/start") {
+                (beh.start_status, beh.start_body.clone())
+            } else {
+                (404u16, json!({"code": 404}))
+            }
+        };
+
+        if path.ends_with("/start/start")
+            && (200..300).contains(&status)
+            && response_value.get("code").and_then(Value::as_i64) == Some(0)
+        {
+            let _ = std::fs::write(status_file, "running\n");
+        }
+
+        let payload = serde_json::to_vec(&response_value).unwrap();
+        let reason = match status {
+            200 => "OK",
+            401 => "Unauthorized",
+            _ => "Status",
+        };
+        let header = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&payload);
+        let _ = stream.flush();
+    }
+
+    fn pop_check_response(beh: &mut MockBehavior) -> (u16, Value) {
+        if beh.check_queue.len() > 1 {
+            beh.check_queue.pop_front().unwrap()
+        } else {
+            beh.check_queue
+                .front()
+                .cloned()
+                .unwrap_or_else(|| (200, json!({"code": 0, "data": {"dependencyApps": []}})))
+        }
+    }
+
+    fn sh_quote(value: &Path) -> String {
+        format!("'{}'", value.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    struct Fixture {
+        // Drop order matters: stop the HTTP server and restore env before removing files/releasing lock.
+        server: RecordedServer,
+        _root: TempDir,
+        state_dir: PathBuf,
+        address: fnos::LocalAddress,
+        _env_guard: EnvGuard,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Fixture {
+        fn new(initial_token: &str) -> Self {
+            let lock = env_lock().lock().unwrap_or_else(|error| error.into_inner());
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let root_path = std::env::temp_dir()
+                .join(format!("fas-fnos-app-test-{}-{unique}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root_path);
+            std::fs::create_dir_all(root_path.join("cfg/profiles")).unwrap();
+            std::fs::create_dir_all(root_path.join("state")).unwrap();
+            let root = TempDir(root_path.clone());
+
+            let state_dir = root_path.join("state");
+            let status_file = state_dir.join("status");
+            std::fs::write(&status_file, "stopped\n").unwrap();
+            std::fs::write(state_dir.join("cli_mode"), "guard\n").unwrap();
+            std::fs::write(state_dir.join("calls.log"), "").unwrap();
+
+            let session_file = root_path.join("cfg/profiles/scheduler.json");
+            write_session(&session_file, initial_token, "safe-code-1");
+
+            let script_path = root_path.join("fake-fnos-cli");
+            let script = format!(
+                "#!/bin/sh\n\
+                 state_dir={state_dir}\n\
+                 session_file={session_file}\n\
+                 status_file=\"$state_dir/status\"\n\
+                 calls_log=\"$state_dir/calls.log\"\n\
+                 joined=\" $* \"\n\
+                 case \"$joined\" in\n\
+                   *\" app status \"*)\n\
+                     status=$(cat \"$status_file\" 2>/dev/null || printf stopped)\n\
+                     printf '{{\"appName\":\"{TARGET}\",\"status\":\"%s\"}}\\n' \"$status\"\n\
+                     exit 0\n\
+                     ;;\n\
+                   *\" login --refresh \"*)\n\
+                     printf 'refresh\\n' >> \"$calls_log\"\n\
+                     printf '%s\\n' '{{\"accessToken\":\"token-refreshed\",\"accessCode\":\"safe-code-2\"}}' > \"$session_file\"\n\
+                     printf '{{\"token_persisted\":true,\"refresh_token_persisted\":true}}\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                   *\" app start \"*)\n\
+                     mode=$(cat \"$state_dir/cli_mode\" 2>/dev/null || printf guard)\n\
+                     case \"$mode\" in\n\
+                       normal)\n\
+                         printf 'cli_normal_start\\n' >> \"$calls_log\"\n\
+                         printf 'running\\n' > \"$status_file\"\n\
+                         printf 'Started app\\n'\n\
+                         exit 0\n\
+                         ;;\n\
+                       other_error)\n\
+                         printf 'cli_other_error\\n' >> \"$calls_log\"\n\
+                         echo 'Error: app-center start failed with code 10500' >&2\n\
+                         exit 1\n\
+                         ;;\n\
+                       *)\n\
+                         printf 'cli_guard\\n' >> \"$calls_log\"\n\
+                         echo 'Error: app-center start has dependency app changes that require App Center UI' >&2\n\
+                         exit 1\n\
+                         ;;\n\
+                     esac\n\
+                     ;;\n\
+                 esac\n\
+                 echo 'unexpected fake cli args' >&2\n\
+                 exit 2\n",
+                state_dir = sh_quote(&state_dir),
+                session_file = sh_quote(&session_file),
+            );
+            std::fs::write(&script_path, script).unwrap();
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let server = RecordedServer::start(status_file);
+            let address = fnos::LocalAddress {
+                url: server.base_url.clone(),
+                host: "127.0.0.1".to_string(),
+                port: server
+                    .base_url
+                    .rsplit(':')
+                    .next()
+                    .and_then(|port| port.parse::<u16>().ok())
+                    .unwrap(),
+            };
+            let env_guard = EnvGuard::set(&root_path.join("cfg"), &script_path);
+
+            Self {
+                server,
+                _root: root,
+                state_dir,
+                address,
+                _env_guard: env_guard,
+                _lock: lock,
+            }
+        }
+
+        fn set_cli_mode(&self, mode: &str) {
+            std::fs::write(self.state_dir.join("cli_mode"), format!("{mode}\n")).unwrap();
+        }
+
+        fn cli_calls(&self) -> String {
+            std::fs::read_to_string(self.state_dir.join("calls.log")).unwrap()
+        }
+    }
+
+    fn write_session(path: &Path, token: &str, code: &str) {
+        std::fs::write(
+            path,
+            json!({
+                "accessToken": token,
+                "accessCode": code,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn qwenpaw_deps_data() -> Value {
+        json!({
+            "isSystemVersionMatch": true,
+            "dependencyApps": [
+                {
+                    "appName": "nodejs_v24",
+                    "isInstalled": true,
+                    "isMatch": true,
+                    "canInstall": false,
+                    "installedAppInfo": {"status": "nostart", "isMatch": false, "version": "24.24.0-1"}
+                },
+                {
+                    "appName": "python312",
+                    "isInstalled": true,
+                    "isMatch": true,
+                    "canInstall": false,
+                    "installedAppInfo": {"status": "nostart", "isMatch": false, "version": "3.12.9"}
+                }
+            ]
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fnos_app_start_guard_fallback_starts_and_confirms() {
+        let fixture = Fixture::new("token-initial");
+        fixture.server.behavior.lock().unwrap().check_queue =
+            VecDeque::from([(200, json!({"code": 0, "data": qwenpaw_deps_data()}))]);
+
+        let result = fnos::execute_app_at(&fixture.address, false, "start", TARGET).await;
+        assert_eq!(result.as_deref(), Ok(DIRECT_STARTED), "result: {result:?}");
+
+        let requests = fixture.server.requests();
+        assert_eq!(requests.len(), 2, "requests: {requests:?}");
+        assert_eq!(requests[0].path, "/ogh/ac/h/app-center/v1/start/check");
+        assert_eq!(requests[1].path, "/ogh/ac/h/app-center/v1/start/start");
+        assert_eq!(
+            requests[0].body,
+            json!({"appName": TARGET, "language": "zh-CN"})
+        );
+        assert_eq!(
+            requests[1].body,
+            json!({"appName": TARGET, "ignoreDependencies": true, "language": "zh-CN"})
+        );
+        for req in &requests {
+            assert_eq!(req.authorization, "Bearer token-initial");
+            assert_eq!(req.access_code, "safe-code-1");
+            assert_eq!(req.access_source, "app");
+        }
+
+        let calls = fixture.cli_calls();
+        assert_eq!(calls.matches("cli_guard").count(), 1);
+        assert!(!calls.contains("refresh"), "calls: {calls}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fnos_app_start_guard_fallback_defers_unmet_dependencies_to_ui() {
+        let cases = [
+            (
+                "not installed",
+                json!({"isSystemVersionMatch": true, "dependencyApps": [{"appName": "nodejs_v24", "isInstalled": false, "isMatch": true, "canInstall": false}]}),
+            ),
+            (
+                "top-level isMatch false",
+                json!({"isSystemVersionMatch": true, "dependencyApps": [{"appName": "nodejs_v24", "isInstalled": true, "isMatch": false, "canInstall": false, "installedAppInfo": {"status": "nostart", "isMatch": true}}]}),
+            ),
+            (
+                "canInstall true",
+                json!({"isSystemVersionMatch": true, "dependencyApps": [{"appName": "nodejs_v24", "isInstalled": true, "isMatch": true, "canInstall": true}]}),
+            ),
+            (
+                "stopped runnable dependency",
+                json!({"isSystemVersionMatch": true, "dependencyApps": [{"appName": "com.other.dep", "isInstalled": true, "isMatch": true, "canInstall": false, "installedAppInfo": {"status": "stopped"}}]}),
+            ),
+            (
+                "system version mismatch",
+                json!({"isSystemVersionMatch": false, "dependencyApps": []}),
+            ),
+        ];
+        for (label, data) in cases {
+            let fixture = Fixture::new("token-initial");
+            fixture.server.behavior.lock().unwrap().check_queue =
+                VecDeque::from([(200, json!({"code": 0, "data": data}))]);
+            let result = fnos::execute_app_at(&fixture.address, false, "start", TARGET).await;
+            assert_eq!(
+                result.as_ref().map_err(String::as_str),
+                Err(DEP_UI_REQUIRED),
+                "case: {label}"
+            );
+            let requests = fixture.server.requests();
+            assert_eq!(requests.len(), 1, "case {label} requests: {requests:?}");
+            assert_eq!(requests[0].path, "/ogh/ac/h/app-center/v1/start/check");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fnos_app_start_fallback_refreshes_on_401_and_retries_with_new_token() {
+        let fixture = Fixture::new("token-initial");
+        {
+            let mut beh = fixture.server.behavior.lock().unwrap();
+            beh.require_bearer = Some("token-refreshed".to_string());
+            beh.check_queue =
+                VecDeque::from([(200, json!({"code": 0, "data": qwenpaw_deps_data()}))]);
+        }
+
+        let result = fnos::execute_app_at(&fixture.address, false, "start", TARGET).await;
+        assert_eq!(result.as_deref(), Ok(DIRECT_STARTED), "result: {result:?}");
+
+        let calls = fixture.cli_calls();
+        assert_eq!(calls.matches("refresh\n").count(), 1, "calls: {calls}");
+
+        let requests = fixture.server.requests();
+        assert_eq!(requests.len(), 3, "requests: {requests:?}");
+        assert_eq!(requests[0].authorization, "Bearer token-initial");
+        assert_eq!(requests[1].authorization, "Bearer token-refreshed");
+        assert_eq!(requests[1].access_code, "safe-code-2");
+        assert_eq!(requests[2].path, "/ogh/ac/h/app-center/v1/start/start");
+        assert_eq!(requests[2].authorization, "Bearer token-refreshed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fnos_app_start_fallback_stops_after_second_401_without_starting() {
+        let fixture = Fixture::new("token-initial");
+        fixture.server.behavior.lock().unwrap().require_bearer = Some("never-matches".to_string());
+
+        let result = fnos::execute_app_at(&fixture.address, false, "start", TARGET).await;
+        assert_eq!(result.as_ref().map_err(String::as_str), Err(fnos::APP_AUTH_REQUIRED));
+
+        let calls = fixture.cli_calls();
+        assert_eq!(calls.matches("refresh\n").count(), 1, "calls: {calls}");
+        let requests = fixture.server.requests();
+        assert_eq!(requests.len(), 2, "requests: {requests:?}");
+        assert!(requests.iter().all(|r| r.path.ends_with("/start/check")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fnos_app_start_non_guard_paths_do_not_call_http() {
+        // Normal CLI start success remains untouched.
+        {
+            let fixture = Fixture::new("token-initial");
+            fixture.set_cli_mode("normal");
+            let result = fnos::execute_app_at(&fixture.address, false, "start", TARGET).await;
+            assert_eq!(result.as_deref(), Ok(NORMAL_STARTED));
+            assert!(fixture.server.requests().is_empty());
+        }
+
+        // Non-guard CLI failure (e.g. 10500) never falls into direct start.
+        {
+            let fixture = Fixture::new("token-initial");
+            fixture.set_cli_mode("other_error");
+            let result = fnos::execute_app_at(&fixture.address, false, "start", TARGET).await;
+            assert_eq!(
+                result.as_ref().map_err(String::as_str),
+                Err("飞牛应用中心拒绝当前状态下的启停操作，请在应用中心检查应用状态")
+            );
+            assert!(fixture.server.requests().is_empty());
+        }
+    }
+}
